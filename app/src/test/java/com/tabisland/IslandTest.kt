@@ -133,6 +133,21 @@ class IslandTest {
         assertEquals(1, renders) // the render that lets top() skip a flash whose switch is off
     }
 
+    @Test fun lookingDoesNotAskItsOwnCallerToRenderAgain() {
+        var renders = 0; var previews = 0
+        val t = System.currentTimeMillis()
+        fun expireOne() { Island.post(queued("a", until = t + 1000)); Island.post(queued("b", until = t + 60_000)); renders = 0; previews = 0; Island.top(t + 2000, on = all) }
+        Island.onChange = { renders++ }
+        expireOne()
+        assertEquals("b", Island.flash?.id)
+        assertEquals(0, renders)
+        repeat(3) { Island.dismissFlash() }
+        Island.preview = { previews++ } // two callers now: the other one must hear of it
+        expireOne()
+        assertTrue(renders > 0 && previews > 0)
+        Island.preview = null; Island.onChange = null
+    }
+
     @Test fun ringingCallParksMessagesUntilItEnds() {
         val t = System.currentTimeMillis()
         Island.call = call

@@ -3,4 +3,6 @@
 <resources>
     <item type="id" name="scroll" />
     <item type="id" name="reply" />
+    <!-- TalkBack action on the pill -->
+    <item type="id" name="a11y_cycle" />
 </resources>

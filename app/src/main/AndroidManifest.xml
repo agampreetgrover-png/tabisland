@@ -7,6 +7,8 @@
 
     <!-- package visibility: app icons and long-press launch for any launchable app -->
     <queries>
+        <!-- owns the audio output panel the music card's speaker button opens -->
+        <package android:name="com.android.systemui" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

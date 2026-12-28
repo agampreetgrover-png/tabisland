@@ -342,13 +342,18 @@
       },
       {
         "name": "spring-grow",
-        "value": "width response 0.36s, height response 0.46s, damping 0.8",
-        "purpose": "Growing out of the camera: widens first, then drops; ~1.5% overshoot."
+        "value": "Motion.EXPAND_W / EXPAND_H: width response 0.36s damping 0.8, height response 0.46s damping 0.76",
+        "purpose": "Growing out of the camera: widens first, then drops; one overshoot, under 4%."
       },
       {
         "name": "spring-shrink",
-        "value": "width response 0.40s, height response 0.30s, damping 1.0",
+        "value": "Motion.COLLAPSE_W / COLLAPSE_H: width response 0.34s, height response 0.26s, damping 1.0",
         "purpose": "Shrinking back: pulls up first, then narrows; no overshoot."
+      },
+      {
+        "name": "spring-split-merge",
+        "value": "Motion.SPLIT 0.38s damping 0.78; Motion.MERGE 0.26s damping 1.0",
+        "purpose": "The second bubble leaving the pill, and sinking back into it."
       },
       {
         "name": "ease-out",
@@ -448,6 +453,16 @@
         "purpose": "The padlock opens."
       },
       {
+        "name": "card",
+        "value": "CONFIRM opening, CLOCK_TICK closing",
+        "purpose": "A card opens or closes; one tick at most when a drag already crossed the threshold."
+      },
+      {
+        "name": "swap",
+        "value": "CLOCK_TICK",
+        "purpose": "A swipe or a tap on the bubble brings another activity to the pill."
+      },
+      {
         "name": "fit-tick",
         "value": "CLOCK_TICK",
         "purpose": "Stage fitting: a value reaches or crosses 0, or hits the end of its range. Respects the Haptics switch."
@@ -535,7 +550,7 @@
     "rules": [
       {
         "name": "The True Black Rule",
-        "body": "The island is #000000 on screen, always (a brand commitment in PRODUCT.md). It may carry borrowed colour inside a card, but the pill itself is never tinted, lightened or given a border.",
+        "body": "The island is #000000 on screen, always (a brand commitment in PRODUCT.md). It may carry borrowed colour inside a card, but the pill itself is never tinted or lightened. One exception to its bare edge: while music shows, the pill and card carry a 1dp hairline in the music accent at 35% opacity.",
         "section": "colors"
       },
       {
@@ -571,7 +586,7 @@
       "**Do** show selection and \"on\" in bone, with ink text or thumbs on it.",
       "**Do** use tabular figures for every number that updates in place.",
       "**Do** keep content in the island concentric with the pill's round end, and start card text below the camera band.",
-      "**Do** put new island motion on the springs (grow: responses 0.36s/0.46s, damping 0.8; shrink: 0.40s/0.30s, damping 1) and keep velocity across interruptions.",
+      "**Do** put new island motion on the springs (`Motion.kt` names them all; add a spec there instead of a new curve) and keep velocity across interruptions.",
       "**Do** check the system \"Remove animations\" setting: springs snap, blurs are skipped, the waveform holds still and the ripple rings disappear.",
       "**Do** give custom controls a TalkBack role and a state (\"Calls, selected, button\"; \"+4 dp\")."
     ],

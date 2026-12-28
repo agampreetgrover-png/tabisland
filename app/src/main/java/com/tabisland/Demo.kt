@@ -42,6 +42,9 @@ object Demo {
             "nav" to "Navigation",
             "download" to "Download",
             "torch" to "Flashlight",
+            "split" to "Two at once",
+            "record" to "Recording",
+            "hotspot" to "Hotspot",
         ),
         "System" to listOf(
             "charge" to "Charging",
@@ -57,6 +60,8 @@ object Demo {
     private const val NAV = "demo-nav"
     private const val DOWNLOAD = "demo-download"
     private const val TORCH = "demo-torch"
+    private const val RECORD = "demo-record"
+    private const val HOTSPOT = "demo-hotspot"
     private const val FLASH = "demo-flash"
     private const val FLASH2 = "demo-flash-2"
     private val handler = Handler(Looper.getMainLooper())
@@ -69,7 +74,8 @@ object Demo {
             style.startsWith("call") || style == "incall" -> "call"
             style.startsWith("notif") || style == "queue" || style == "alarm" -> "notif"
             style == "download" -> "progress"
-            style == "timer" || style == "nav" || style == "torch" -> style
+            style == "hotspot" -> "privacy"
+            style == "timer" || style == "nav" || style == "torch" || style == "split" || style == "record" -> style
             else -> "preview"
         }
         val now = System.currentTimeMillis()
@@ -85,7 +91,8 @@ object Demo {
                 c.drawCircle(s / 2, s * 1.0f, s * 0.36f, p)  // shoulders, cut off by the tile's edge
             })
             // after clear() only a real call/timer can be here; never overwrite it, clear() couldn't give it back
-            "incall" -> if (Island.call == null) Island.call = Call(callKey(), "Mom", "", appIcon, listOf(action("Hang up")), SystemClock.elapsedRealtime() - 42_000, null, null)
+            "incall" -> if (Island.call == null) Island.call = Call(callKey(), "Mom", "", appIcon,
+                listOf(action("Mute"), action("Speaker"), action("Hang up")), SystemClock.elapsedRealtime() - 42_000, null, null)
             "call-dialing" -> if (Island.call == null) Island.call = Call(callKey(), "Rahul", "Calling…", letter("R", 0xFF00796B.toInt(), ctx),
                 listOf(action("Hang up")), null, null, null, ringing = false)
             "notif" -> message(ctx, "Mom", "Are you coming home for dinner tonight? I made your favourite.", appIcon)
@@ -113,6 +120,16 @@ object Demo {
             "nav" -> Island.putOngoing(Ongoing(NAV, "nav", "200 m", "", ctx.tinted(R.drawable.ic_turn_right, WHITE), WHITE, null, 3, null, null))
             "download" -> download(appIcon, 0)
             "torch" -> Island.putOngoing(Ongoing(TORCH, "torch", "Flashlight", "", ctx.tinted(R.drawable.ic_flashlight, YELLOW), YELLOW, null, 2, null, null))
+            // navigation in the pill, an order on its way in the bubble; both on the demo's own switch
+            "split" -> {
+                Island.putOngoing(Ongoing(NAV, "split", "200 m", "", ctx.tinted(R.drawable.ic_turn_right, WHITE), WHITE, null, 3, null, null))
+                Island.putOngoing(Ongoing(DOWNLOAD, "split", "", "12m", appIcon, BLUE, 60, 2, null, null, label = "Delivery, 12 minutes"))
+            }
+            "record" -> Island.putOngoing(Ongoing(RECORD, "record", "", "", ctx.tinted(R.drawable.ic_live_record, RED), RED, null, 2, null, null,
+                base = SystemClock.elapsedRealtime(), pulse = true, label = "Screen recording"))
+            // rank 2, though the real one waits below music: it must show in the pill even while music plays
+            "hotspot" -> Island.putOngoing(Ongoing(HOTSPOT, "privacy", "", "Hotspot", ctx.tinted(R.drawable.ic_live_hotspot, GREEN), GREEN, null, 2, null, null,
+                label = "In use: Wi-Fi hotspot"))
             "charge" -> flash(ctx, R.drawable.ic_bolt, "Charging", "80%", GREEN, 80)
             "battery" -> flash(ctx, R.drawable.ic_battery_alert, "Low Battery", "20%", RED, 20)
             "silent" -> flash(ctx, R.drawable.ic_bell_off, "Silent", "On", RED, null)
@@ -145,6 +162,8 @@ object Demo {
         Island.removeOngoing(NAV)
         Island.removeOngoing(DOWNLOAD)
         Island.removeOngoing(TORCH)
+        Island.removeOngoing(RECORD)
+        Island.removeOngoing(HOTSPOT)
         Island.demo = null
     }
 

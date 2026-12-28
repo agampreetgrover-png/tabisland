@@ -273,12 +273,12 @@ A monochrome black-to-bone scale with five semantic signal colours that each mea
 - **Press Ripple** (#FFFFFF24): the ripple on every pressable settings surface.
 
 ### Borrowed colour (computed, not tokens)
-- **Music accent:** the album art averaged to one pixel, brightened to HSV value at least 0.9. Colours the waveform and the seek bar fill. White when there is no art.
+- **Music accent:** the album art's vibrant colour (Palette: vibrant, then light vibrant, then dominant), brightened to at least 4.5:1 on black. Colours the waveform, the seek bar fill and the music hairline. A song with no readable art gets a drawn record on one of eight sleeve colours, always the same for the same song.
 - **Notification card:** a top-to-bottom gradient from black (under the camera band) into the app's colour (`Notification.color`, else the icon's dominant colour, else Signal Blue), with saturation clamped to 0.45–0.85 and HSV value 0.22 then 0.48, so white text stays legible on yellow and green brands.
 - **Card glow:** album art or caller photo, blurred 48dp at 60% opacity, under a black scrim gradient (20% → 67% → 90% black, top to bottom).
 
 ### Named Rules
-**The True Black Rule.** The island is #000000 on screen, always (a brand commitment in PRODUCT.md). It may carry borrowed colour inside a card, but the pill itself is never tinted, lightened or given a border.
+**The True Black Rule.** The island is #000000 on screen, always (a brand commitment in PRODUCT.md). It may carry borrowed colour inside a card, but the pill itself is never tinted or lightened. One exception to its bare edge: while music shows, the pill and card carry a 1dp hairline in the music accent at 35% opacity.
 
 **The Signal Rule.** Each signal colour means one thing, on both surfaces. In settings, green appears only when something is on or done; a control is never green just to look active.
 
@@ -384,13 +384,15 @@ A row with a 28dp step mark, a two-line title (16sp/500 bone) and subtitle (13sp
 ### The Island (signature component)
 A black pill anchored to the camera, sized by two springs (width and height), whose content materialises out of the hole.
 
-- **Priority:** ringing call > message or system flash > call in progress > timer > navigation/flashlight > music > download progress > idle pill.
-- **Compact anatomy:** [icon + label] [camera gap] [value | ring gauge | waveform | chronometer]. The left icon is 22dp (28dp for the unlock padlock); the right value is in the item's signal colour. The ring gauge is 18dp with a stroke of 16% of its size, its track at ~27% alpha, filling from empty over 700ms (150ms delay, decelerate). The waveform is four round-capped bars in a 20 × 14dp box, bouncing while music plays, flat at 15% when paused.
-- **Music card:** 52dp art (12dp radius), title and artist, a waveform top right (level with the title, where the pill's waveform was), a seek row with times, and the controls row. Dragging down on the music pill pulls it open 1:1 with the finger; dragging up on the card closes it.
+- **Priority:** ringing call > message or system flash > call in progress > timer > navigation/recording/flashlight > music > download or delivery > hotspot/mic/camera > idle pill.
+- **Second bubble:** with two or more lasting activities, the pill keeps one and a black circle as tall as the pill holds another, 6dp off its right end. The newest activity is always in one of the two. Swipe the pill sideways to cycle; tap the bubble to swap it in (music and calls open their card). Messages, system events and ringing calls take the island alone, and a card merges the bubble back into the pill.
+- **Compact anatomy:** [icon + label] [camera gap] [value | ring gauge | waveform | chronometer]. The left icon is 22dp (28dp for the unlock padlock); the right value is in the item's signal colour. The ring gauge is 18dp with a stroke of 16% of its size, its track at ~27% alpha, filling from empty over 700ms (150ms delay, decelerate). The waveform is four round-capped bars in a 20 × 14dp box, bouncing while music plays, flat at 15% when paused. A screen recording is a slowly pulsing red dot and its running time. A delivery shows its arrival time in short ("12m") or its countdown, beside the ring if it has one.
+- **Music card:** 52dp art (12dp radius), title and artist, a waveform top right (level with the title, where the pill's waveform was), a seek row with times, and the controls row: app badge and the player's own like button on the left, previous/play/next centred, audio output on the right. The like button is hidden when the player offers none. Dragging down on the music pill pulls it open 1:1 with the finger; dragging up on the card closes it.
 - **Incoming call card:** a 48dp round photo with two green rings rippling out of it every 1.8s, a muted caption above the 21sp name, and the call buttons. Hidden from screen sharing.
+- **Call in progress card:** a tap on the pill opens it: 48dp photo, 17sp name, running time with a small green waveform (decoration; call audio is never read), then 44dp Mute, Speaker and Hang up buttons, only those the call's notification offers. One that is on turns white with a black glyph. Hidden from screen sharing.
 - **Message card:** 48dp round photo or icon, the sender (up to 2 lines) with the app name beside it, the message (up to 2 lines), then up to three action chips, on the black-to-brand gradient. Hidden from screen sharing. Flick up to dismiss.
-- **Motion:** see the sidecar for exact values. Growing is bouncy (damping 0.8, about 1.5% overshoot); shrinking is critically damped (damping 1). Growing, the pill widens first and then drops; shrinking, it pulls up first and then narrows. Content fades in while scaling from 0.9 and unblurring from 14px over 240ms; the compact halves slide outward 14dp from the camera; card rows rise 8dp one after another (40ms apart). On the way out, content fades, shrinks to 0.94 and blurs to 16px in 120ms, and the pill waits 70ms before shrinking so it never closes over visible content. A drag hands the finger's velocity to the springs. Interruptions keep the current size and velocity.
-- **Haptics:** a context click when the island grows, a long-press buzz only when there is an app to open, a confirm tick as the unlock padlock opens.
+- **Motion:** see the sidecar for exact values. Growing is bouncy (one overshoot, under 4%); shrinking is critically damped and faster. Growing, the pill widens first and then drops; shrinking, it pulls up first and then narrows. Content runs on springs too: it fades in while scaling from 0.92 and unblurring from 16px; the compact halves slide outward 14dp from the camera; card rows rise 8dp one after another (40ms apart). On the way out, content does the reverse in about 120ms, and the pill waits 70ms before shrinking so it never closes over visible content. A drag hands the finger's velocity to the springs. Under the finger the island stretches by at most 5% along the drag and narrows across it, resists past its ends, and leans up to 6dp sideways, always about the camera so the hole stays covered. Interruptions keep the current size and velocity.
+- **Haptics:** a confirm when a card opens, a clock tick when one closes, when a drag crosses the open/close threshold and when activities swap, a confirm when the flashlight is turned off from the island, a context click when the pill grows for something new, a long-press buzz only when there is an app to open, a confirm tick as the unlock padlock opens.
 
 ## Do's and Don'ts
 
@@ -401,7 +403,7 @@ A black pill anchored to the camera, sized by two springs (width and height), wh
 - **Do** show selection and "on" in bone, with ink text or thumbs on it.
 - **Do** use tabular figures for every number that updates in place.
 - **Do** keep content in the island concentric with the pill's round end, and start card text below the camera band.
-- **Do** put new island motion on the springs (grow: responses 0.36s/0.46s, damping 0.8; shrink: 0.40s/0.30s, damping 1) and keep velocity across interruptions.
+- **Do** put new island motion on the springs (`Motion.kt` names them all; add a spec there instead of a new curve) and keep velocity across interruptions.
 - **Do** check the system "Remove animations" setting: springs snap, blurs are skipped, the waveform holds still and the ripple rings disappear.
 - **Do** give custom controls a TalkBack role and a state ("Calls, selected, button"; "+4 dp").
 

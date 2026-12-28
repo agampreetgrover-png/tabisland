@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 import android.media.session.MediaController
+import android.media.session.PlaybackState
 import android.provider.Settings
 
 const val WHITE = 0xFFFFFFFF.toInt()
@@ -54,6 +55,7 @@ class Call(
     override val pkg: String?,
     override val open: PendingIntent?,
     val ringing: Boolean = since == null,
+    val screening: Boolean = false, // the phone is asking who it is: not ringing, but it can still be answered
 ) : Live
 
 /** [base] is the chronometer base (elapsedRealtime); null means show [label] instead. */
@@ -69,7 +71,9 @@ class Timer(
 
 /**
  * A live activity that lasts while something is on: navigation, flashlight, a download. [pref] is its settings switch.
- * [rank] ≥ 2 shows above music (navigation, flashlight); below 2 only when nothing else is going on (progress).
+ * [rank] ≥ 2 shows above music (navigation, recording, flashlight); below 2 only when nothing else is going on
+ * (progress, then hotspot/mic/camera). [base] is a chronometer base (elapsedRealtime) shown counting up (or down: [countDown]) instead
+ * of [text]; [pulse] breathes the icon; [label] is what TalkBack says when the pill itself is only a glyph or "12m".
  */
 class Ongoing(
     val key: String,
@@ -82,6 +86,10 @@ class Ongoing(
     val rank: Int,
     override val pkg: String?,
     override val open: PendingIntent?,
+    val base: Long? = null,
+    val pulse: Boolean = false,
+    val countDown: Boolean = false,
+    val label: String = "",
 ) : Live
 
 class Media(
@@ -96,9 +104,13 @@ class Media(
     val speed: Float,
     override val pkg: String?,
     override val open: PendingIntent?,
+    val like: Like? = null,
 ) : Live {
     fun positionNow(elapsed: Long) = if (playing) position + ((elapsed - positionAt) * speed).toLong() else position
 }
+
+/** The player's own like button: a session action ([custom]), or its notification's ([intent]). No [icon]: draw a heart. */
+class Like(val title: String, val icon: Drawable?, val custom: PlaybackState.CustomAction?, val intent: PendingIntent?)
 
 /** Shared state written by MediaListener / IslandService / MainActivity (one process, main thread). */
 object Island {
@@ -107,7 +119,12 @@ object Island {
     var timer: Timer? = null
         set(v) { field = v; changed() }
     var media: Media? = null
-        set(v) { field = v; changed() }
+        set(v) {
+            // music back after a pause is news again; the moment between two songs isn't a pause
+            val old = field
+            if (v?.playing == true && old?.playing == false && v.lastPlayed - old.lastPlayed >= STEP_MS) fresh = idOf(v)
+            field = v; changed()
+        }
     var flash: Flash? = null
         private set(v) { field = v; changed() }
     private val queue = ArrayDeque<Pair<Flash, Long>>() // waiting flashes, each with how long it shows
@@ -119,12 +136,16 @@ object Island {
         set(v) { field = v; preview?.invoke() } // the settings screen's status follows the island starting or stopping
     /** Set while the settings screen's preview is on screen; it redraws alongside the real island. */
     var preview: (() -> Unit)? = null
-    private fun changed() { onChange?.invoke(); preview?.invoke() }
+    private var looking = false // inside top(), whose caller draws the result itself
+    // with a preview up there are two callers, and either may have moved the queue on: tell both
+    private fun changed() { if (!looking || preview != null) onChange?.invoke(); preview?.invoke() }
+    /** Set while the island service runs: a finger is on the real island, so nothing may move on under it. */
+    var held: (() -> Boolean)? = null
     /** Cancels a notification by key; set while MediaListener is connected. */
     var cancel: ((String) -> Unit)? = null
     /** The feature switch the running demo shows ("call", "notif", …): the service forces only it on. Null for none, or the always-on system demos. */
     var demo: String? = null
-        set(v) { field = v; changed() }
+        set(v) { field = v; if (v != null) { chosen = null; beside = null }; changed() } // a demo plays in the pill, whatever was swiped to before
     /** A calibration slider is being touched: the service shows the idle pill even with "idle" off. */
     var calibrating = false
         set(v) { field = v; changed() }
@@ -143,9 +164,12 @@ object Island {
         catch (e: SecurityException) {}
     }
 
-    fun putOngoing(o: Ongoing) { ongoing[o.key] = o; changed() }
+    /** [news]: something started inside an activity that is already there, e.g. the camera while the hotspot is on. */
+    fun putOngoing(o: Ongoing, news: Boolean = false) { ongoing[o.key] = o; if (news) fresh = idOf(o); changed() }
+    fun ongoing(key: String): Ongoing? = ongoing[key]
     fun removeOngoing(key: String) { if (ongoing.remove(key) != null) changed() }
-    fun clearOngoing(keep: String) { if (ongoing.keys.retainAll { it == keep }) changed() }
+    fun clearOngoing(vararg keep: String) { if (ongoing.keys.retainAll { it in keep }) changed() }
+    fun hasOngoing(pref: String) = ongoing.values.any { it.pref == pref }
 
     /**
      * Shows [f] now, or queues it behind a live flash. An update of the same flash (key and id) replaces it instead.
@@ -184,11 +208,40 @@ object Island {
         flash = n?.let { (f, ms) -> f.copy(until = now + ms) }
     }
 
+    // ---- dual bubble: who has the pill and who the bubble beside it. Items are kept by [idOf]: each update brings a new object ----
+
+    private var acts = emptyList<Live>() // what the last top() had to arrange, best first
+    private var chosen: String? = null // the item the user brought to the pill; it stays there until it ends
+    private var beside: String? = null // the item that gets the bubble: the newest one, or the one just swapped out of the pill
+    private var fresh: String? = null // an item already known that is worth seeing like a new one
+    /** What goes in the bubble beside the item the last [top] returned. Null for none. */
+    var second: Live? = null
+        private set
+
+    /** Brings the next ([step] > 0: the one in the bubble) or the previous activity to the pill. */
+    fun cycle(step: Int) {
+        chosen = cycled(acts, chosen, beside, step) ?: return
+        beside = null
+        changed()
+    }
+
+    /** Brings [l], tapped in the bubble, to the pill; the pill's item takes the bubble. */
+    fun promote(l: Live) {
+        beside = arrange(acts, chosen, beside).first?.let(::idOf)
+        chosen = idOf(l)
+        changed()
+    }
+
     /** Set by the service on each render: keyguard up or the island hidden. Kept here so the settings preview agrees. */
     var hold = false
 
     /** [hold]: messages wait, unseen and not used up (keyguard up, or the island hidden); system events still show. */
     fun top(now: Long, hold: Boolean = this.hold, on: (String) -> Boolean): Live? {
+        looking = true
+        try { return look(now, hold, on) } finally { looking = false }
+    }
+
+    private fun look(now: Long, hold: Boolean, on: (String) -> Boolean): Live? {
         if (call?.let { it.ringing && on("call") } == true) {
             // the ringing call covers every flash: park a message, unseen, at the head of the queue with its full
             // time instead of letting it run out under the call; system events (unlock, charging) are stale by then,
@@ -203,25 +256,65 @@ object Island {
                 next(now, queue.firstOrNull { !hold || it.first.key != "notif" } ?: break)
             }
         }
-        return pick(call, flash, timer, ongoing.values, media, now, on)
+        // kept up to date behind a flash or ringing call too: they only interrupt, the choice is still there afterwards
+        val known = acts.map(::idOf)
+        acts = activities(call, timer, ongoing.values, media, now, on)
+        val ids = acts.map(::idOf)
+        if (chosen !in ids || !on("split")) chosen = null
+        // one that just started must be seen, even when two others outrank it
+        (ids.firstOrNull { it !in known } ?: fresh?.takeIf { it in ids })?.let { beside = it }
+        fresh = null
+        val (main, side) = arrange(acts, chosen, beside)
+        val over = takeover(call, flash, now, on)
+        second = if (over == null && on("split")) side else null
+        return over ?: main
     }
+}
+
+/** What stays the same about an activity while its updates replace the object. Null for a flash, which is never kept. */
+fun idOf(l: Live): String? = when (l) {
+    is Call -> "call:" + l.key
+    is Timer -> "timer:" + l.key
+    is Ongoing -> "ongoing:" + l.key
+    is Media -> "media"
+    is Flash -> null
+}
+
+/** What has the island to itself, with no bubble: a ringing call, else a flash. */
+private fun takeover(call: Call?, flash: Flash?, now: Long, on: (String) -> Boolean): Live? =
+    call?.takeIf { on("call") && it.ringing } ?: flash?.takeIf { it.until > now && on(it.key) }
+
+/** Everything that lasts, best first: call in progress > timer > navigation/flashlight > music > progress. */
+fun activities(call: Call?, timer: Timer?, ongoing: Collection<Ongoing>, media: Media?, now: Long, on: (String) -> Boolean): List<Live> {
+    val (high, low) = ongoing.filter { on(it.pref) }.sortedByDescending { it.rank }.partition { it.rank >= 2 }
+    return listOfNotNull(call?.takeIf { on("call") && !it.ringing }, timer?.takeIf { on("timer") }) + high +
+        listOfNotNull(media?.takeIf { on("media") && (it.playing || now - it.lastPlayed < PAUSED_KEEP_MS) }) + low
+}
+
+/**
+ * The pill's and the bubble's item out of [acts]: the [chosen] one or else the best, and [beside] or else the next one
+ * round after it, so swiping on brings the bubble's item to the pill.
+ */
+fun arrange(acts: List<Live>, chosen: String?, beside: String?): Pair<Live?, Live?> {
+    val i = acts.indexOfFirst { idOf(it) == chosen }.coerceAtLeast(0)
+    val rest = acts.drop(i + 1) + acts.take(i)
+    return acts.getOrNull(i) to (rest.firstOrNull { idOf(it) == beside } ?: rest.firstOrNull())
+}
+
+/** The [chosen] after a swipe: forward ([step] > 0) to the bubble's item, or back to the one before. Null with nothing to cycle. */
+fun cycled(acts: List<Live>, chosen: String?, beside: String?, step: Int): String? {
+    val (main, side) = arrange(acts, chosen, beside)
+    if (main == null || side == null) return null
+    return idOf(if (step > 0) side else acts[(acts.indexOf(main) - 1 + acts.size) % acts.size])
 }
 
 /**
  * Priority: ringing call > flash > call in progress > timer > navigation/flashlight > music > progress > idle (null).
  * [on] answers the per-feature switches.
  */
-fun pick(call: Call?, flash: Flash?, timer: Timer?, ongoing: Collection<Ongoing>, media: Media?, now: Long, on: (String) -> Boolean): Live? {
-    val top = ongoing.filter { on(it.pref) }.maxByOrNull { it.rank }
+fun pick(call: Call?, flash: Flash?, timer: Timer?, ongoing: Collection<Ongoing>, media: Media?, now: Long, on: (String) -> Boolean): Live? =
     // a call in progress is only a pill: messages must still pop over it, the system banners are off while the island runs
-    return call?.takeIf { on("call") && it.ringing }
-        ?: flash?.takeIf { it.until > now && on(it.key) }
-        ?: call?.takeIf { on("call") }
-        ?: timer?.takeIf { on("timer") }
-        ?: top?.takeIf { it.rank >= 2 }
-        ?: media?.takeIf { on("media") && (it.playing || now - it.lastPlayed < PAUSED_KEEP_MS) }
-        ?: top
-}
+    takeover(call, flash, now, on) ?: activities(call, timer, ongoing, media, now, on).firstOrNull()
 
 /**
  * Colourful average of ARGB pixels (e.g. an app icon): each pixel weighs alpha × chroma, so white, grey, black and

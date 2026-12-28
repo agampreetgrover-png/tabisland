@@ -12,9 +12,12 @@ It is measured from the phone's real camera cutout and moves with spring physics
 
 ## Features
 
-- **Calls:** incoming, outgoing and in-progress, with answer and decline buttons.
+- **Two at once:** a second activity waits in its own bubble beside the pill. Tap it to swap, or swipe the pill sideways to cycle.
+- **Calls:** incoming, outgoing and in-progress, with answer and decline buttons. A call in progress opens into a card with its timer and the mute, speaker and hang up buttons your dialer offers.
 - **Messages:** expand into a card with reply actions. New ones queue instead of replacing each other.
-- **Live activity:** music with controls, timers, navigation, downloads and the flashlight.
+- **Music:** from any player, with cover art, seeking, the player's like button and an audio output switcher.
+- **Live activity:** timers, navigation, screen recording, downloads, deliveries with their arrival time, and the flashlight.
+- **In use:** hotspot, microphone and camera.
 - **System:** charging, low battery and ringer changes.
 - A settings screen that previews every style on demand, turns each feature on or off, and lets you drag and pinch the island to fit your camera.
 
@@ -31,7 +34,7 @@ It is measured from the phone's real camera cutout and moves with spring physics
 ./gradlew test            # unit tests
 ```
 
-The app has no dependencies beyond the Android SDK. It is plain Kotlin with Android Views, with no XML layouts, Compose or Material library.
+The only dependency beyond the Android SDK is AndroidX Palette, which picks the album art's colour. It is plain Kotlin with Android Views, with no XML layouts, Compose or Material library.
 
 ## Setup
 

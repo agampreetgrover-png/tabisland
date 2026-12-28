@@ -53,13 +53,15 @@ object Prefs {
     val groups = listOf(
         "What the island shows" to listOf(
             "media" to "Music",
-            "peek" to "Show the song when Spotify starts",
+            "peek" to "Show the song when music starts",
             "call" to "Calls (off: Android shows all pop-ups)", // Android picks a call's pop-up before the island could hand it back
             "notif" to "Notifications",
             "timer" to "Timers and stopwatch",
             "nav" to "Navigation",
             "torch" to "Flashlight",
             "progress" to "Downloads and deliveries",
+            "record" to "Screen recording",
+            "privacy" to "Hotspot, microphone and camera",
         ),
         "System events" to listOf(
             "charge" to "Charging",
@@ -69,6 +71,7 @@ object Prefs {
         ),
         "Behaviour" to listOf(
             "idle" to "Show the pill when idle",
+            "split" to "Second bubble for two things at once",
             "fullscreen" to "Hide in fullscreen apps",
             "haptics" to "Haptics",
         ),
@@ -464,17 +467,19 @@ class MainActivity : Activity() {
     /** The service's render(), minus everything that only matters on the real screen (keyguard, fullscreen, peeks). */
     private fun renderPreview() {
         handler.removeCallbacks(renderLater)
+        if (Island.held?.invoke() == true) return // top() would move the queue on under that finger; its release calls back
         val now = System.currentTimeMillis()
         if ((Island.onChange != null) != runningShown) refreshStatus() // the island started or stopped under this screen
         val live = Island.top(now) { it == Island.demo || prefs.getBoolean(it, true) }
+        val second = Island.second // for the bubble, set by top()
         // with "Show the pill when idle" off the real island is empty at rest; the stage still shows where it would sit,
         // dimmed, so there is something to drag
         val ghost = live == null && !prefs.getBoolean("idle", true) && !Island.calibrating
-        preview.show(live, live is Call && live.ringing, true, false)
+        preview.show(live, live is Call && live.ringing, true, false, second)
         preview.alpha = if (ghost) 0.4f else 1f
         stageHint.animate().alpha(if (live == null && !Island.calibrating) 1f else 0f).setDuration(150).start()
         if (Island.demo == null) { playing?.isSelected = false; playing = null; playingStyle = null } // the demo ended: no chip is playing
-        expiry(live)?.let { handler.postDelayed(renderLater, it - now + 16) }
+        listOf(live, second).forEach { l -> expiry(l)?.let { handler.postDelayed(renderLater, it - now + 16) } }
     }
 
     // ---- demos ----
