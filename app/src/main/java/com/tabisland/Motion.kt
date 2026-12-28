@@ -24,6 +24,7 @@ object Motion {
     val CONTENT = Spec(0.26f, 1f)
     val CONTENT_OUT = Spec(0.12f, 1f)
     val PRESS = Spec(0.2f, 0.9f)
+    val DIM = Spec(1.2f, 1f)
     /** A pulled pill let go. */
     val PULL = Spec(0.32f, 0.7f)
 

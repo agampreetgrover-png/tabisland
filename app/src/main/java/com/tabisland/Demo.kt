@@ -39,15 +39,22 @@ object Demo {
         ),
         "Live" to listOf(
             "timer" to "Timer",
+            "timers" to "Two timers",
             "nav" to "Navigation",
             "download" to "Download",
             "torch" to "Flashlight",
             "split" to "Two at once",
+            "cricket" to "Cricket",
+            "transit" to "Cab",
             "record" to "Recording",
             "hotspot" to "Hotspot",
+            "otp" to "One-time code",
+            "clip" to "Copied text",
+            "tools" to "Quick tools",
         ),
         "System" to listOf(
             "charge" to "Charging",
+            "limit" to "Charge limit",
             "battery" to "Low battery",
             "silent" to "Silent mode",
             "unlock" to "Unlock",
@@ -62,6 +69,8 @@ object Demo {
     private const val TORCH = "demo-torch"
     private const val RECORD = "demo-record"
     private const val HOTSPOT = "demo-hotspot"
+    private const val CRICKET = "demo-cricket"
+    private const val TRANSIT = "demo-transit"
     private const val FLASH = "demo-flash"
     private const val FLASH2 = "demo-flash-2"
     private val handler = Handler(Looper.getMainLooper())
@@ -75,7 +84,10 @@ object Demo {
             style.startsWith("notif") || style == "queue" || style == "alarm" -> "notif"
             style == "download" -> "progress"
             style == "hotspot" -> "privacy"
-            style == "timer" || style == "nav" || style == "torch" || style == "split" || style == "record" -> style
+            style == "otp" || style == "clip" -> style
+            style == "timers" -> "timer"
+            style == "timer" || style == "nav" || style == "torch" || style == "split" || style == "record" ||
+                style == "cricket" || style == "transit" || style == "tools" -> style
             else -> "preview"
         }
         val now = System.currentTimeMillis()
@@ -115,11 +127,18 @@ object Demo {
             }
             "alarm" -> message(ctx, "Alarm", "7:00 AM · Wake up", ctx.tinted(R.drawable.ic_bell, ORANGE), accent = ORANGE,
                 actions = listOf(action("Snooze"), action("Stop")))
-            "timer" -> if (Island.timer == null) Island.timer = Timer(TIMER, "Timer", ctx.tinted(R.drawable.ic_timer, ORANGE),
-                SystemClock.elapsedRealtime() + 5 * 60_000, true, null, null)
+            "timer" -> Island.setTimers(TIMER, listOf(timer(ctx, "", "Timer", 5 * 60)))
+            "timers" -> Island.setTimers(TIMER, listOf(timer(ctx, "-2", "Laundry", 25 * 60), timer(ctx, "", "Pasta", 4 * 60 + 12)))
             "nav" -> Island.putOngoing(Ongoing(NAV, "nav", "200 m", "", ctx.tinted(R.drawable.ic_turn_right, WHITE), WHITE, null, 3, null, null))
             "download" -> download(appIcon, 0)
             "torch" -> Island.putOngoing(Ongoing(TORCH, "torch", "Flashlight", "", ctx.tinted(R.drawable.ic_flashlight, YELLOW), YELLOW, null, 2, null, null))
+            // through the same readers as the real ones; rank 2 for cricket too, so it shows even while music plays
+            "cricket" -> "Punjab Kings need 49 runs in 28 balls. Last ball: FOUR, driven through the covers.".let { t ->
+                cricket(listOf("PBKS 142/3 (15.2 ov)", t))?.let {
+                    Island.putOngoing(it.ongoing(CRICKET, "cricket", "PBKS 142/3 (15.2 ov)", t, appIcon, WHITE, null, 2, null, null)) } }
+            "transit" -> "White Swift, PB02 AB 1234. Your start PIN is 4821.".let { t ->
+                transit("Cab", null, listOf("Arriving in 4 mins", t))?.let {
+                    Island.putOngoing(it.ongoing(TRANSIT, "transit", "Arriving in 4 mins", t, appIcon, BLUE, null, 2, null, null)) } }
             // navigation in the pill, an order on its way in the bubble; both on the demo's own switch
             "split" -> {
                 Island.putOngoing(Ongoing(NAV, "split", "200 m", "", ctx.tinted(R.drawable.ic_turn_right, WHITE), WHITE, null, 3, null, null))
@@ -130,7 +149,12 @@ object Demo {
             // rank 2, though the real one waits below music: it must show in the pill even while music plays
             "hotspot" -> Island.putOngoing(Ongoing(HOTSPOT, "privacy", "", "Hotspot", ctx.tinted(R.drawable.ic_live_hotspot, GREEN), GREEN, null, 2, null, null,
                 label = "In use: Wi-Fi hotspot"))
-            "charge" -> flash(ctx, R.drawable.ic_bolt, "Charging", "80%", GREEN, 80)
+            // made up, and never copied: real = false
+            "otp" -> if (Island.otp == null) Island.otp = Otp("482913", FLASH, "Bank", appIcon, now + SHOW_MS, null, null, real = false)
+            "clip" -> Island.clip = Clip(now + SHOW_MS, real = false)
+            "charge" -> flash(ctx, R.drawable.ic_bolt, "Fast charging", "42m to full", GREEN, 45)
+            "limit" -> flash(ctx, R.drawable.ic_bolt, "80% charged", "Unplug", GREEN, 80)
+            "tools" -> {} // the strip isn't an item: the service and the preview open it for this demo
             "battery" -> flash(ctx, R.drawable.ic_battery_alert, "Low Battery", "20%", RED, 20)
             "silent" -> flash(ctx, R.drawable.ic_bell_off, "Silent", "On", RED, null)
             "unlock" -> Island.post(Flash("preview", "", "", icon = UnlockDrawable(WHITE), id = FLASH, until = now + 1800))
@@ -156,7 +180,9 @@ object Demo {
     fun clear() {
         handler.removeCallbacksAndMessages(null)
         if (Island.call?.key?.startsWith(CALL) == true) Island.call = null
-        if (Island.timer?.key == TIMER) Island.timer = null
+        Island.setTimers(TIMER, emptyList())
+        if (Island.otp?.real == false) Island.otp = null
+        if (Island.clip?.real == false) Island.clip = null
         Island.removeFlash(FLASH)
         Island.removeFlash(FLASH2)
         Island.removeOngoing(NAV)
@@ -164,8 +190,13 @@ object Demo {
         Island.removeOngoing(TORCH)
         Island.removeOngoing(RECORD)
         Island.removeOngoing(HOTSPOT)
+        Island.removeOngoing(CRICKET)
+        Island.removeOngoing(TRANSIT)
         Island.demo = null
     }
+
+    private fun timer(ctx: Context, id: String, label: String, s: Int) =
+        Timer(TIMER + id, label, ctx.tinted(R.drawable.ic_timer, ORANGE), SystemClock.elapsedRealtime() + s * 1000L, true, null, null)
 
     // the service keeps a swiped-up call minimised by its key: a shared key would open the next demo call minimised
     private var calls = 0

@@ -5,8 +5,11 @@ import android.annotation.SuppressLint
 import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -23,6 +26,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import android.util.Log
@@ -81,12 +85,19 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
     private val renderLater = Runnable { render() }
     private var added = false
     private var shown: Live? = null
-    // every way the card closes cancels the 8 s auto-collapse, or an old one would cut a later card (a peek) short
+    // every way the card closes cancels the 8 s auto-collapse, or an old one would cut a later card (a peek) short. Only a
+    // card that was open: each render sets these to false for whatever isn't up, and that mustn't keep the other one open
     private var expanded = false
-        set(v) { field = v; if (!v) handler.removeCallbacks(collapse) }
+        set(v) { if (field && !v) handler.removeCallbacks(collapse); field = v }
     private var minimised: String? = null // key of the ringing call the user swiped up to the pill
-    private val collapse = Runnable { if (expanded && !island.held) { expanded = false; render() } }
+    private var toolsOpen = false // the idle island's strip
+        set(v) { if (field && !v) handler.removeCallbacks(collapse); field = v }
+    private val collapse: Runnable = Runnable { if ((expanded || toolsOpen) && !island.held) { expanded = false; toolsOpen = false; render() } }
     private var barsVisible = true
+    private val front = FrontApp()
+    private var quietApps = emptySet<String>()
+    private var inQuietApp = false
+    private var dnd = false
     private var lockedShown = false // the keyguard state the last render used
     private var battery = -1
     private var lowArmed = true
@@ -141,7 +152,7 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
             setOnTouchListener { _, e ->
                 // a touch anywhere else closes the music card, as tapping outside a sheet would
                 if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
-                    if (expanded) { stopPeek(); expanded = false; render() }
+                    if (expanded || toolsOpen) { stopPeek(); expanded = false; toolsOpen = false; render() }
                     return@setOnTouchListener true
                 }
                 val ev = MotionEvent.obtain(e)
@@ -152,9 +163,22 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
             }
         }
         bubbleView = object : View(this) {
-            override fun setPressed(pressed: Boolean) { super.setPressed(pressed); island.pressBubble(pressed) }
+            override fun setPressed(pressed: Boolean) {
+                super.setPressed(pressed)
+                if (pressed) pressedId = second?.let(::idOf)
+                island.pressBubble(pressed)
+            }
+            override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(info)
+                island.bubbleLabel()?.let { info.contentDescription = it }
+                quickLabel(second)?.let { info.addAction(AccessibilityAction(AccessibilityNodeInfo.ACTION_LONG_CLICK, it)) }
+            }
             override fun getAccessibilityClassName(): CharSequence = android.widget.Button::class.java.name
-        }.apply { setOnClickListener { tapBubble() } }
+        }.apply {
+            setOnClickListener { tapBubble() }
+            setOnLongClickListener { holdBubble() }
+            isHapticFeedbackEnabled = false // the island gives its own, if haptics are on
+        }
         place()
         wm.addView(island, lp)
         wm.addView(touchView, touchLp)
@@ -167,10 +191,13 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
         }
         // all actions here are protected system broadcasts, so no other app can send them
-        registerReceiver(events, filter, RECEIVER_EXPORTED)
+        @SuppressLint("InlinedApi") val exported = RECEIVER_EXPORTED // a plain number, which Android 12 ignores
+        registerReceiver(events, filter, exported)
         getSystemService(CameraManager::class.java).registerTorchCallback(torch, handler)
+        readDnd(); readQuietApps()
         // session callbacks arrive in bursts of 6–12; coalesce them into one render per frame
         Island.onChange = { handler.removeCallbacks(renderLater); handler.post(renderLater) }
         Island.held = { island.held }
@@ -181,6 +208,8 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
     override fun onDestroy() {
         Island.onChange = null
         Island.held = null
+        clips.stop()
+        Island.otp = null; Island.clip = null
         Island.clearFlashes("notif") // a later restart mustn't show these as new
         Island.showing = false; Island.syncHeadsUp(this) // island gone: give the system banners back
         Island.hold = false // the settings preview reads it: a last render in landscape mustn't park its message demos
@@ -208,17 +237,36 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
         if (!added) return
         // lockdown locks the keyguard with the screen on and no broadcast: the keyguard window coming up is our cue
         if (keyguardLocked() != lockedShown) render()
+        event?.let(front::event)
         val list = windows
         if (list.isEmpty()) return // no window info: never guess fullscreen
+        if (Prefs.on(prefs, "clip")) clips.check() else clips.stop()
         val sw = wm.currentWindowMetrics.bounds.width()
         val r = Rect()
         val visible = list.any { it.type == AccessibilityWindowInfo.TYPE_SYSTEM && run { it.getBoundsInScreen(r); r.top == 0 && r.width() >= sw } }
-        if (visible != barsVisible) {
-            barsVisible = visible
-            Log.d(TAG, "status bar visible=$visible")
+        val listed = front.listed
+        val quiet = quietNow(list)
+        if (visible != barsVisible || quiet != inQuietApp || quiet && listed != front.listed) {
+            barsVisible = visible; inQuietApp = quiet
+            Log.d(TAG, "status bar visible=$visible quiet app=$quiet")
             render()
         }
     }
+
+    /** Is the island over an app the user wants it out of? Free while none is chosen: this runs on every window change. */
+    private fun quietNow(list: List<AccessibilityWindowInfo>): Boolean {
+        if (quietApps.isEmpty()) return false
+        front.look(list, cameraX, wm.currentWindowMetrics.bounds.height() / 8)
+        return front.pkg in quietApps
+    }
+
+    private fun readQuietApps() {
+        quietApps = HashSet(prefs.getStringSet(QUIET_APPS, null).orEmpty())
+        inQuietApp = quietNow(windows)
+    }
+
+    private fun readDnd() { dnd = isDnd(getSystemService(NotificationManager::class.java).currentInterruptionFilter) }
+
     override fun onInterrupt() {}
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -237,6 +285,7 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
     }
 
     override fun onSharedPreferenceChanged(p: SharedPreferences?, key: String?) {
+        if (key == null || key == QUIET_APPS) readQuietApps()
         place(); render()
     }
 
@@ -277,38 +326,64 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
         val locked = keyguardLocked()
         lockedShown = locked
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val hidden = landscape || (!barsVisible && prefs.getBoolean("fullscreen", true))
-        val on = { k: String -> k == Island.demo || prefs.getBoolean(k, true) }
+        // not on the lock screen: the app is behind it, and messages wait there anyway. Unless it was opened over it (a camera)
+        val hidden = landscape || inQuietApp && (!locked || front.listed) || (!barsVisible && prefs.getBoolean("fullscreen", true))
+        val quiet = dnd && prefs.getBoolean("dnd", true)
+        val on = { k: String -> k == Island.demo || Prefs.on(prefs, k) && !(quiet && mutedByDnd(k)) }
         // message text over the keyguard would bypass the system's "hide sensitive content" setting; locked or
         // hidden, messages wait unseen instead of running out
-        Island.hold = locked || hidden
+        // private things are for the phone's owner: no message or code behind the keyguard, and of a trip only its minutes.
+        // From screen-off on, as the keyguard may come up a moment later and they would be there when the screen wakes
+        val shy = locked || !getSystemService(PowerManager::class.java).isInteractive
+        Island.hold = locked || hidden // only then do messages wait: with no keyguard they would all play at the next wake
         signals.refresh(locked)
-        val live = Island.top(now) { on(it) && !(locked && it == "notif") }
+        val top = Island.top(now) { on(it) && !(shy && it in SECRET) }?.guarded(shy)
+        val demoTools = Island.demo == "tools"
+        val live = top.takeUnless { l ->
+            // the flashlight switched on from the strip stays in it; its pill comes once the strip closes
+            toolsOpen && l is Ongoing && l.key == "torch" && Island.second == null || demoTools && l !is Flash && !(l is Call && l.ringing)
+        }
+        val idleOn = prefs.getBoolean("idle", true) || Island.calibrating
+        // without the quick tools touches go through it, to the app or the notification shade
+        val idleTouch = live == null && idleOn && !locked && !hidden && on("tools")
+        if (!idleTouch) toolsOpen = false // anything new takes the island back
         val prev = shown
         if (live == null || prev == null || live::class != prev::class) expanded = false
         // an open call card closes with its call, when another takes its place, and on the lock screen
         if (live is Call && (locked || live.ringing || live.key != (prev as? Call)?.key)) expanded = false
+        if (live is Ongoing && (live.card == null || idOf(live) != prev?.let(::idOf))) expanded = false
         if (Island.call?.let { it.ringing && it.key == minimised } != true) minimised = null
-        maybePeek(live, now, hidden || locked)
+        maybePeek(live, now, hidden || locked || quiet && mutedByDnd("peek"))
         shown = live
         // the bubble's paused music runs out on its own too
-        listOf(live, Island.second).forEach { l -> expiry(l)?.let { handler.postDelayed(renderLater, it - now + 16) } }
+        listOf(live, Island.second, Island.otp, Island.clip).forEach { l -> expiry(l)?.let { handler.postDelayed(renderLater, it - now + 16) } }
         // hidden (landscape, fullscreen), locked (messages wait above), notifications off, or calls off (Android picks a
         // call's pop-up when it is posted, before the island could hand it back): the system's own pop-ups must show
         // the real switches, not demo mode: a demo must not take real notifications away from the system banner
         Island.showing = !hidden && !locked && prefs.getBoolean("notif", true) && prefs.getBoolean("call", true)
         Island.syncHeadsUp(this)
-        val big = if (live is Call && live.ringing) live.key != minimised else expanded
+        val big = if (live is Call && live.ringing) live.key != minimised else if (live == null) toolsOpen || demoTools else expanded
         // TalkBack: on a new card the focused control is gone, and the pill says something else
-        val card = Triple(live?.javaClass, (live as? Flash)?.let { it.key + it.id } ?: (live as? Call)?.key, big)
+        val card = Triple(live?.javaClass, when (live) {
+            is Flash -> live.key + live.id
+            is Otp -> live.note + live.code
+            is Clip -> live.until
+            else -> live?.let(::idOf)
+        }, big)
         if (card != a11yCard) {
             a11yCard = card
             if (a11yFocus >= 0) a11yEvent(a11yFocus, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED) // old views still up
             a11yFocus = -1; hovered = -1
         }
         Log.d(TAG, "render ${live?.javaClass?.simpleName ?: "idle"} expanded=$big hidden=$hidden")
-        second = Island.second.takeUnless { big || hidden }
-        island.show(live, big, prefs.getBoolean("idle", true) || Island.calibrating, hidden, second)
+        second = Island.second.takeUnless { big || hidden }?.guarded(shy)
+        bubbleView.isLongClickable = quickLabel(second) != null // else holding it is just a slow tap
+        val limitUp = live is Flash && live.key == "limit"
+        // before show(): the pill growing for it has no haptic of its own then
+        if (charging.seen(limitUp, !hidden && !(live is Call && live.ringing), on("limit"))) island.buzz(HapticFeedbackConstants.CONFIRM)
+        island.idleTouch = idleTouch
+        if (big && live == null) island.tools = if (demoTools) ToolsState.DEMO else tools.state(Prefs.on(prefs, "recorder"))
+        island.show(live, big, idleOn, hidden, second)
         touchView.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) // the mirrored controls below changed
         // the outgoing card is still shown through its 120 ms fade, so that list had it too: again once it's gone
         handler.removeCallbacks(a11yRefresh); handler.postDelayed(a11yRefresh, 150)
@@ -376,7 +451,11 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
                 isEnabled = v.isEnabled
                 isVisibleToUser = true
                 setBoundsInScreen(screenRect(v))
-                if (v.isClickable) { isClickable = true; addAction(AccessibilityAction.ACTION_CLICK) }
+                if (v.isClickable) {
+                    isClickable = true
+                    val copies = v === island.getChildAt(0) && shown is Otp
+                    addAction(if (copies) AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "Copy") else AccessibilityAction.ACTION_CLICK)
+                }
                 if (v is SeekBar) { // the song position: its range and steps, as the real SeekBar offers them
                     val own = v.createAccessibilityNodeInfo()
                     rangeInfo = own.rangeInfo
@@ -385,7 +464,12 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
                 if (v === island.getChildAt(0)) { // the pill: its long-press and swipe-up gestures, when they do something
                     val l = shown
                     if (l?.pkg != null) { isLongClickable = true; addAction(AccessibilityAction.ACTION_LONG_CLICK) }
-                    if (expanded || l is Flash || l is Call && l.ringing && l.key != minimised) addAction(AccessibilityAction.ACTION_DISMISS)
+                    if (island.idleTouch && !toolsOpen) {
+                        isLongClickable = true
+                        addAction(AccessibilityAction(AccessibilityNodeInfo.ACTION_LONG_CLICK, "Recent activity"))
+                        if (Prefs.on(prefs, "tools")) addAction(AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "Open quick tools"))
+                    }
+                    if (expanded || toolsOpen || l is Flash || l is Otp || l is Clip || l is Call && l.ringing && l.key != minimised) addAction(AccessibilityAction.ACTION_DISMISS)
                     if (second != null) addAction(AccessibilityAction(R.id.a11y_cycle, "Show the next activity")) // its sideways swipe
                 }
                 isAccessibilityFocused = id == a11yFocus
@@ -406,7 +490,8 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
                     a11yFocus = -1
                     a11yEvent(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED)
                 }
-                AccessibilityNodeInfo.ACTION_CLICK -> return v.performClick() // the pill's click is tap()
+                AccessibilityNodeInfo.ACTION_CLICK ->
+                    if (v === island.getChildAt(0) && island.idleTouch && !toolsOpen) openTools() else return v.performClick() // the pill's click is tap()
                 AccessibilityNodeInfo.ACTION_LONG_CLICK -> if (v === island.getChildAt(0)) longPress() else return false
                 AccessibilityNodeInfo.ACTION_DISMISS -> if (v === island.getChildAt(0)) swipeUp() else return false
                 R.id.a11y_cycle -> {
@@ -462,8 +547,27 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
         if (expanded && !getSystemService(AccessibilityManager::class.java).isTouchExplorationEnabled) handler.postDelayed(collapse, 8000)
     }
 
+    private var pressedId: String? = null // what was in the bubble when the finger went down on it
+
+    /** The bubble's quick action: pause or resume, or turn the flashlight off. Nothing opens and nothing swaps. */
+    private fun holdBubble(): Boolean {
+        val l = second ?: return false
+        if (quickLabel(l) == null) return false
+        // something else slid in under the finger: do nothing to it
+        if (island.held || bubbleView.isPressed && idOf(l) != pressedId) return true
+        Island.keepBeside(l)
+        island.buzz(HapticFeedbackConstants.CONTEXT_CLICK)
+        when (l) {
+            is Media -> media { if (l.playing) it.pause() else it.play() }
+            is Timer -> open(l.toggle) // behind the keyguard it unlocks first, as a tap does
+            is Ongoing -> torchOff(quiet = true)
+            else -> {}
+        }
+        return true
+    }
+
     /** Which items a tap on the bubble opens, rather than only bringing them to the pill. */
-    private fun hasCard(l: Live) = l is Media || l is Call
+    private fun hasCard(l: Live) = l is Media || l is Call || l is Ongoing && l.card != null
 
     override fun canvas(h: Int) {
         val hh = max(h, 1)
@@ -510,6 +614,12 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
         stopPeek()
         when (val l = shown) {
             is Media -> if (!expanded) { expanded = true; render() } else open(l.open)
+            is Otp -> {
+                if (l.real) { clips.own(); copyCode(this, l.code); Recent.add(Kind.CODE, l.app) } // the app, never the code
+                island.buzz(HapticFeedbackConstants.CONFIRM)
+                if (Island.otp === l) Island.otp = null // not a newer one that came in under the finger
+            }
+            is Clip -> clip(share = true)
             is Flash -> {
                 if (l.autoCancel) l.id?.let { Island.cancel?.invoke(it) }
                 open(l.open); Island.dismissFlash(l)
@@ -525,7 +635,8 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
                     if (expanded) { expanded = false; render() }
                 }
             }
-            is Ongoing -> if (l.key == "torch") torchOff() else open(l.open)
+            is Ongoing -> if (l.key == "torch") torchOff()
+                else if (l.card != null && !expanded && !keyguardLocked()) { expanded = true; render() } else open(l.open)
             null -> {}
             else -> open(l.open)
         }
@@ -533,19 +644,28 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
 
     override fun longPress() {
         stopPeek()
+        if (shown == null) return openRecent() // the idle island
         val pkg = shown?.pkg ?: return
         val launch = packageManager.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return
         if (keyguardLocked()) UnlockActivity.start(this, null, launch) else startActivity(launch)
         if (expanded) { expanded = false; render() }
     }
 
+    private fun openRecent() {
+        if (expanded || toolsOpen) return
+        val i = Intent(this, RecentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (keyguardLocked()) UnlockActivity.start(this, null, i) else startActivity(i) // names: never over the keyguard
+    }
+
     override fun swipeUp() {
         stopPeek()
         val l = shown
         when {
-            expanded -> { expanded = false; render() }
+            expanded || toolsOpen -> { expanded = false; toolsOpen = false; render() }
             l is Call && l.ringing && l.key != minimised -> { minimised = l.key; render() }
             l is Flash -> Island.dismissFlash(l)
+            l is Otp -> if (Island.otp === l) Island.otp = null
+            l is Clip -> Island.clip = null
         }
     }
 
@@ -556,6 +676,23 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
         Island.dismissFlash(f) // an expired card may already have given way to the next one: leave that one up
     }
 
+    // ---- copied text ----
+
+    private val clips = ClipWatch(handler, { windows }) {
+        // with TalkBack it takes longer to get to its buttons
+        val ms = if (getSystemService(AccessibilityManager::class.java).isTouchExplorationEnabled) 15_000 else 5000
+        if (!keyguardLocked()) Island.clip = Clip(System.currentTimeMillis() + ms)
+    }
+
+    override fun clip(share: Boolean) {
+        val real = Island.clip?.real
+        Island.clip = null
+        if (real != true) return
+        if (share) ClipActivity.share(this)
+        else getSystemService(ClipboardManager::class.java).clearPrimaryClip() // needs no focus, unlike reading it
+        if (!share) island.buzz(HapticFeedbackConstants.CONFIRM)
+    }
+
     /** End of every touch on the pill: renders were held while the finger was down. */
     override fun released() {
         stopPeek()
@@ -564,8 +701,42 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
             render()
             Island.preview?.invoke() // it waited too
             handler.removeCallbacks(collapse)
-            if (expanded) handler.postDelayed(collapse, 8000)
+            // with TalkBack a card or the strip stays until it is closed
+            if ((expanded || toolsOpen) && !getSystemService(AccessibilityManager::class.java).isTouchExplorationEnabled) handler.postDelayed(collapse, 8000)
         }
+    }
+
+    // ---- the idle island's strip ----
+
+    private val tools by lazy { Tools(this, handler, ::launch) }
+
+    override fun openTools() {
+        if (!island.idleTouch || shown != null || !Prefs.on(prefs, "tools")) return
+        toolsOpen = true
+        render() // held back while the finger is down: released() renders it then
+    }
+
+    override fun tool(t: Tool) {
+        if (Island.demo == "tools") return // the demo's buttons are only a picture
+        island.buzz(HapticFeedbackConstants.CLOCK_TICK)
+        when (t) {
+            Tool.TORCH -> if (Island.ongoing("torch") != null) torchOff(quiet = true) else tools.torchOn()
+            Tool.RINGER -> tools.ringer()
+            // no app may switch it since Android 13: its page does
+            Tool.BLUETOOTH -> launch(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            Tool.DND -> tools.dnd()
+            Tool.RECORDER -> tools.record()
+        }
+        render() // each change also calls back once it is done
+    }
+
+    /** Opens a page from the strip, which closes for it; behind the keyguard it unlocks first. */
+    private fun launch(i: Intent) {
+        toolsOpen = false
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try { if (keyguardLocked()) UnlockActivity.start(this, null, i) else startActivity(i) }
+        catch (e: ActivityNotFoundException) { Log.w(TAG, "no page for ${i.action}", e) }
+        render()
     }
 
     override fun media(action: (MediaController.TransportControls) -> Unit) {
@@ -593,6 +764,7 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
 
     override fun send(pi: PendingIntent?) {
         pi ?: return
+        Recent.sent(Island.call, Island.call?.actions?.firstOrNull { it.actionIntent == pi }?.title?.toString())
         val opts = ActivityOptions.makeBasic()
         if (Build.VERSION.SDK_INT >= 36) {
             opts.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS)
@@ -641,11 +813,11 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
         }
     }
 
-    private fun torchOff() {
+    private fun torchOff(quiet: Boolean = false) {
         val id = torchId ?: return
         try {
             getSystemService(CameraManager::class.java).setTorchMode(id, false)
-            island.buzz(HapticFeedbackConstants.CONFIRM)
+            if (!quiet) island.buzz(HapticFeedbackConstants.CONFIRM)
         } catch (e: Exception) { // CameraAccessException / IllegalArgumentException: camera busy or gone
             Log.w(TAG, "could not turn the torch off", e)
         }
@@ -657,13 +829,12 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
 
     // ---- system popups ----
 
+    private val charging by lazy { Charging(this, handler) }
+
     private val events = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
-                // read now: the sticky BATTERY_CHANGED that sets [battery] may not have arrived yet ("Charging -1%")
-                Intent.ACTION_POWER_CONNECTED -> getSystemService(BatteryManager::class.java)
-                    .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).takeIf { it in 0..100 }
-                    ?.let { flash("charge", R.drawable.ic_bolt, "Charging", "$it%", GREEN, it) }
+                Intent.ACTION_POWER_CONNECTED -> charging.plugged()
                 Intent.ACTION_BATTERY_CHANGED -> {
                     val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100 / i.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
                     val plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
@@ -676,8 +847,9 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
                         flash("battery", R.drawable.ic_battery_alert, "Low Battery", "$level%", RED, level)
                     }
                     battery = level
+                    charging.reading(level, plugged, prefs.getInt("limit", 0))
                 }
-                AudioManager.RINGER_MODE_CHANGED_ACTION -> if (!isInitialStickyBroadcast) {
+                AudioManager.RINGER_MODE_CHANGED_ACTION -> if (toolsOpen) render() else if (!isInitialStickyBroadcast) { // the strip shows it itself
                     when (i.getIntExtra(AudioManager.EXTRA_RINGER_MODE, -1)) {
                         AudioManager.RINGER_MODE_SILENT -> flash("silent", R.drawable.ic_bell_off, "Silent", "On", RED)
                         AudioManager.RINGER_MODE_VIBRATE -> flash("silent", R.drawable.ic_vibrate, "Vibrate", "On", ORANGE)
@@ -691,10 +863,13 @@ class IslandService : AccessibilityService(), IslandView.Host, SharedPreferences
                 // message cards still up or queued at screen-off would otherwise reappear over the lock screen on wake
                 Intent.ACTION_SCREEN_OFF -> {
                     Island.clearFlashes("notif")
-                    expanded = false; stopPeek(); render()
+                    // a code that comes in later, behind the keyguard, still waits for the unlock
+                    Island.otp = null; Island.clip = null
+                    expanded = false; toolsOpen = false; stopPeek(); render()
                 }
                 // nothing else re-renders on lock: hand pop-ups back to the system while the keyguard is up
                 Intent.ACTION_SCREEN_ON -> render()
+                NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED -> { readDnd(); render() }
             }
         }
     }

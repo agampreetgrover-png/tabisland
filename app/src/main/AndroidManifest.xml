@@ -5,6 +5,9 @@
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
 
+    <!-- the quick tools' silent mode: Android asks for this access, and the user has to grant it, before an app may enter or leave silent -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+
     <!-- package visibility: app icons and long-press launch for any launchable app -->
     <queries>
         <!-- owns the audio output panel the music card's speaker button opens -->
@@ -27,6 +30,20 @@
             </intent-filter>
         </activity>
 
+        <!-- chooses the apps the island hides in -->
+        <activity
+            android:name=".QuietAppsActivity"
+            android:exported="false"
+            android:label="Quiet apps"
+            android:windowSoftInputMode="stateHidden|adjustResize" />
+
+        <!-- the log of recent events: not exported, and never shown over the keyguard -->
+        <activity
+            android:name=".RecentActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:label="Recent activity" />
+
         <!-- inline reply for message-card actions: the overlay window can't take keyboard focus -->
         <activity
             android:name=".ReplyActivity"
@@ -36,6 +53,14 @@
             android:noHistory="true"
             android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar"
             android:windowSoftInputMode="stateVisible|adjustResize" />
+
+        <!-- invisible: reads what was copied, to share it, after a tap on the copy chip -->
+        <activity
+            android:name=".ClipActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- invisible: asks to dismiss the keyguard, then opens what the island tap pointed at -->
         <activity

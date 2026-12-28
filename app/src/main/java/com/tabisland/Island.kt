@@ -10,6 +10,8 @@ import android.graphics.drawable.Drawable
 import android.media.session.MediaController
 import android.media.session.PlaybackState
 import android.provider.Settings
+import kotlin.math.abs
+import kotlin.math.max
 
 const val WHITE = 0xFFFFFFFF.toInt()
 const val GREEN = 0xFF30D158.toInt()
@@ -42,6 +44,7 @@ data class Flash(
     val until: Long,
     val actions: List<Notification.Action> = emptyList(),
     val autoCancel: Boolean = false,
+    val label: String = "", // what TalkBack says, when the pill's words are too short for it
 ) : Live
 
 /** [since] is the chronometer base (elapsedRealtime) once answered; null while ringing or dialing. [ringing]: incoming, unanswered. */
@@ -58,7 +61,10 @@ class Call(
     val screening: Boolean = false, // the phone is asking who it is: not ringing, but it can still be answered
 ) : Live
 
-/** [base] is the chronometer base (elapsedRealtime); null means show [label] instead. */
+/**
+ * [base] is the chronometer base (elapsedRealtime); null means paused: show [label] instead, [left] is the frozen time in
+ * ms. [toggle] is the notification's own pause or resume button.
+ */
 class Timer(
     val key: String,
     val label: String,
@@ -67,7 +73,31 @@ class Timer(
     val countDown: Boolean,
     override val pkg: String?,
     override val open: PendingIntent?,
-) : Live
+    val left: Long? = null,
+    val toggle: PendingIntent? = null,
+) : Live {
+    fun keyed(k: String) = if (k == key) this else Timer(k, label, icon, base, countDown, pkg, open, left, toggle)
+}
+
+/**
+ * The timers now in one notification, each with the key it had: the first ending mustn't hand its key, and with it the
+ * user's choice, to the second. A changed one (paused, "+1 min") is told by its place, while none came or went.
+ */
+fun keepKeys(note: String, old: List<Timer>, new: List<Timer>): List<Timer> {
+    val rest = old.toMutableList()
+    val keys = arrayOfNulls<String>(new.size)
+    fun take(i: Int, t: Timer?) { if (t != null) { rest -= t; keys[i] = t.key } }
+    new.forEachIndexed { i, t -> take(i, rest.firstOrNull { it.countDown == t.countDown && sameTime(it, t, 1500) }) }
+    if (new.size == old.size) for (i in new.indices) if (keys[i] == null) take(i, rest.first())
+    val used = (old.map { it.key } + keys.filterNotNull()).toMutableSet()
+    return new.mapIndexed { i, t ->
+        t.keyed(keys[i] ?: (sequenceOf(t.key) + generateSequence(1) { it + 1 }.map { "$note#$it" }).first { used.add(it) })
+    }
+}
+
+/** Both running to or from the same moment, or both paused with the same time left. */
+private fun sameTime(a: Timer, b: Timer, within: Long) =
+    if (a.base != null && b.base != null) abs(a.base - b.base) < within else a.base == null && b.base == null && a.left != null && a.left == b.left
 
 /**
  * A live activity that lasts while something is on: navigation, flashlight, a download. [pref] is its settings switch.
@@ -90,6 +120,9 @@ class Ongoing(
     val pulse: Boolean = false,
     val countDown: Boolean = false,
     val label: String = "",
+    val still: Boolean = false, // nothing about it moves or needs watching: it may dim
+    val short: String? = null, // for the bubble, when [text] is too long for it
+    val card: Detail? = null, // a tap opens it
 ) : Live
 
 class Media(
@@ -116,8 +149,13 @@ class Like(val title: String, val icon: Drawable?, val custom: PlaybackState.Cus
 object Island {
     var call: Call? = null
         set(v) { field = v; changed() }
-    var timer: Timer? = null
-        set(v) { field = v; changed() }
+    private val timers = LinkedHashMap<String, List<Timer>>() // by the notification they are in: one can hold several
+    /** Replaces the timers of notification [note]; none removes them. */
+    fun setTimers(note: String, list: List<Timer>) {
+        if (list.isEmpty()) { if (timers.remove(note) == null) return } else timers[note] = keepKeys(note, timers[note].orEmpty(), list)
+        changed()
+    }
+    fun clearTimers() { if (timers.isNotEmpty()) { timers.clear(); changed() } }
     var media: Media? = null
         set(v) {
             // music back after a pause is news again; the moment between two songs isn't a pause
@@ -125,6 +163,11 @@ object Island {
             if (v?.playing == true && old?.playing == false && v.lastPlayed - old.lastPlayed >= STEP_MS) fresh = idOf(v)
             field = v; changed()
         }
+    /** A code to copy, up for a minute at most; then it is forgotten, seen or not. */
+    var otp: Otp? = null
+        set(v) { field = v; changed() }
+    var clip: Clip? = null
+        set(v) { field = v; changed() }
     var flash: Flash? = null
         private set(v) { field = v; changed() }
     private val queue = ArrayDeque<Pair<Flash, Long>>() // waiting flashes, each with how long it shows
@@ -141,6 +184,8 @@ object Island {
     private fun changed() { if (!looking || preview != null) onChange?.invoke(); preview?.invoke() }
     /** Set while the island service runs: a finger is on the real island, so nothing may move on under it. */
     var held: (() -> Boolean)? = null
+    /** Asks for Do Not Disturb on or off, as the notification listener; set while MediaListener is connected. */
+    var askDnd: ((Boolean) -> Unit)? = null
     /** Cancels a notification by key; set while MediaListener is connected. */
     var cancel: ((String) -> Unit)? = null
     /** The feature switch the running demo shows ("call", "notif", …): the service forces only it on. Null for none, or the always-on system demos. */
@@ -188,6 +233,9 @@ object Island {
         if (!live) next(now) else changed()
     }
 
+    /** One with [key] is up or waiting its turn. */
+    fun hasFlash(key: String) = flash?.key == key || queue.any { it.first.key == key }
+
     fun dismissFlash() = next(System.currentTimeMillis())
     /** Dismisses [f] only while it (or an update of it) is still up: a tap on a stale card mustn't take the next one. */
     fun dismissFlash(f: Flash) {
@@ -232,6 +280,13 @@ object Island {
         changed()
     }
 
+    /** Keeps [l] in the bubble while a quick action changes it: a paused timer would otherwise lose its place to the next. */
+    fun keepBeside(l: Live) {
+        // resumed, it may be the soonest to end: that mustn't move it into the pill
+        if (l is Timer) chosen = arrange(acts, chosen, beside).first?.let(::idOf)
+        beside = idOf(l)
+    }
+
     /** Set by the service on each render: keyguard up or the island hidden. Kept here so the settings preview agrees. */
     var hold = false
 
@@ -256,38 +311,56 @@ object Island {
                 next(now, queue.firstOrNull { !hold || it.first.key != "notif" } ?: break)
             }
         }
+        if (otp?.let { it.until <= now } == true) otp = null
+        if (clip?.let { it.until <= now } == true) clip = null
         // kept up to date behind a flash or ringing call too: they only interrupt, the choice is still there afterwards
         val known = acts.map(::idOf)
-        acts = activities(call, timer, ongoing.values, media, now, on)
+        acts = activities(call, timers.values.flatten(), ongoing.values, media, now, on)
         val ids = acts.map(::idOf)
         if (chosen !in ids || !on("split")) chosen = null
         // one that just started must be seen, even when two others outrank it
         (ids.firstOrNull { it !in known } ?: fresh?.takeIf { it in ids })?.let { beside = it }
         fresh = null
         val (main, side) = arrange(acts, chosen, beside)
-        val over = takeover(call, flash, now, on)
+        val over = takeover(call, flash, now, on) ?: otp?.takeIf { on("otp") } ?: clip?.takeIf { on("clip") }
         second = if (over == null && on("split")) side else null
         return over ?: main
     }
 }
 
-/** What stays the same about an activity while its updates replace the object. Null for a flash, which is never kept. */
+/** What stays the same about an activity while its updates replace the object. Null for a flash, a code or the copy chip, which are never kept. */
 fun idOf(l: Live): String? = when (l) {
     is Call -> "call:" + l.key
     is Timer -> "timer:" + l.key
     is Ongoing -> "ongoing:" + l.key
     is Media -> "media"
-    is Flash -> null
+    is Flash, is Otp, is Clip -> null
 }
 
 /** What has the island to itself, with no bubble: a ringing call, else a flash. */
 private fun takeover(call: Call?, flash: Flash?, now: Long, on: (String) -> Boolean): Live? =
     call?.takeIf { on("call") && it.ringing } ?: flash?.takeIf { it.until > now && on(it.key) }
 
-/** Everything that lasts, best first: call in progress > timer > navigation/flashlight > music > progress. */
-fun activities(call: Call?, timer: Timer?, ongoing: Collection<Ongoing>, media: Media?, now: Long, on: (String) -> Boolean): List<Live> {
+/**
+ * The soonest to end first, then stopwatches, then paused ones. An app may show one timer in two notifications (its group
+ * summary): the same time running the same way, or paused with the same left, counts once.
+ */
+fun timerOrder(timers: Collection<Timer>): List<Timer> {
+    val own = ArrayList<Timer>()
+    for (t in timers) if (own.none { it.pkg == t.pkg && it.countDown == t.countDown && sameTime(it, t, 500) }) own += t
+    val (running, paused) = own.partition { it.base != null }
+    val (down, up) = running.partition { it.countDown }
+    return down.sortedBy { it.base } + up + paused
+}
+
+/**
+ * Everything that lasts, best first: call in progress > the first timer > navigation/flashlight > other timers > music >
+ * progress.
+ */
+fun activities(call: Call?, timers: Collection<Timer>, ongoing: Collection<Ongoing>, media: Media?, now: Long, on: (String) -> Boolean): List<Live> {
     val (high, low) = ongoing.filter { on(it.pref) }.sortedByDescending { it.rank }.partition { it.rank >= 2 }
-    return listOfNotNull(call?.takeIf { on("call") && !it.ringing }, timer?.takeIf { on("timer") }) + high +
+    val clocks = if (on("timer")) timerOrder(timers) else emptyList()
+    return listOfNotNull(call?.takeIf { on("call") && !it.ringing }) + clocks.take(1) + high + clocks.drop(1) +
         listOfNotNull(media?.takeIf { on("media") && (it.playing || now - it.lastPlayed < PAUSED_KEEP_MS) }) + low
 }
 
@@ -312,9 +385,39 @@ fun cycled(acts: List<Live>, chosen: String?, beside: String?, step: Int): Strin
  * Priority: ringing call > flash > call in progress > timer > navigation/flashlight > music > progress > idle (null).
  * [on] answers the per-feature switches.
  */
-fun pick(call: Call?, flash: Flash?, timer: Timer?, ongoing: Collection<Ongoing>, media: Media?, now: Long, on: (String) -> Boolean): Live? =
+fun pick(call: Call?, flash: Flash?, timers: Collection<Timer>, ongoing: Collection<Ongoing>, media: Media?, now: Long, on: (String) -> Boolean): Live? =
     // a call in progress is only a pill: messages must still pop over it, the system banners are off while the island runs
-    takeover(call, flash, now, on) ?: activities(call, timer, ongoing, media, now, on).firstOrNull()
+    takeover(call, flash, now, on) ?: activities(call, timers, ongoing, media, now, on).firstOrNull()
+
+/** What a bubble with [l] in it says instead of showing its icon: "12m", or a paused timer's time. Null: the icon says more. */
+fun bubbleText(l: Live): String? = when (l) {
+    is Timer -> if (l.base == null) l.left?.let(::clockText) else null
+    // a percent is the ring's to show; words without a number ("Hotspot") are the icon's
+    is Ongoing -> l.short ?: l.text.takeIf { t -> t.any(Char::isDigit) && '%' !in t }
+    else -> null
+}
+
+/** Non-null while [l] just sits there, and what it shows then: an island left alone dims it. */
+fun still(l: Live?): String? = when (l) {
+    is Media -> if (l.playing) null else "${l.title}\n${l.artist}"
+    is Timer -> if (l.base == null) l.label else null
+    is Ongoing -> if (l.still) l.text else null
+    else -> null
+}
+
+/** What a long press on the bubble does to [l], for TalkBack. Null: nothing, it is only a tap. */
+fun quickLabel(l: Live?): String? = when (l) {
+    is Media -> if (l.playing) "Pause" else "Play"
+    is Timer -> if (l.toggle == null) null else if (l.base == null) "Resume timer" else "Pause timer"
+    is Ongoing -> if (l.key == "torch") "Turn off" else null
+    else -> null
+}
+
+/** "4:12", "1:04:12". */
+fun clockText(ms: Long): String {
+    val s = max(ms, 0L) / 1000
+    return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+}
 
 /**
  * Colourful average of ARGB pixels (e.g. an app icon): each pixel weighs alpha × chroma, so white, grey, black and
@@ -334,6 +437,8 @@ fun dominant(px: IntArray): Int? {
 /** When [live] stops qualifying on its own, so the service knows when to re-check. */
 fun expiry(live: Live?): Long? = when (live) {
     is Flash -> live.until
+    is Otp -> live.until
+    is Clip -> live.until
     is Media -> if (live.playing) null else live.lastPlayed + PAUSED_KEEP_MS
     else -> null
 }

@@ -68,11 +68,11 @@ class LiveSignalsTest {
         val privacy = Ongoing(PRIVACY, "privacy", "", "Mic", null, GREEN, null, 0, null, null)
         val order = Ongoing("o", "progress", "", "12m", null, BLUE, null, 1, null, null)
         val music = Media("Song", "Artist", null, true, 0, 0, 0, 0, 1f, null, null)
-        assertEquals(rec, pick(null, null, null, listOf(privacy, order, rec), music, 0) { true })
-        assertEquals(music, pick(null, null, null, listOf(privacy, order), music, 0) { true })
-        assertEquals(order, pick(null, null, null, listOf(privacy, order), null, 0) { true })
-        assertEquals(privacy, pick(null, null, null, listOf(privacy), null, 0) { true })
-        assertNull(pick(null, null, null, listOf(rec), null, 0) { it != "record" }) // off: nothing, not a timer
+        assertEquals(rec, pick(null, null, emptyList(), listOf(privacy, order, rec), music, 0) { true })
+        assertEquals(music, pick(null, null, emptyList(), listOf(privacy, order), music, 0) { true })
+        assertEquals(order, pick(null, null, emptyList(), listOf(privacy, order), null, 0) { true })
+        assertEquals(privacy, pick(null, null, emptyList(), listOf(privacy), null, 0) { true })
+        assertNull(pick(null, null, emptyList(), listOf(rec), null, 0) { it != "record" }) // off: nothing, not a timer
     }
 
     @Test fun onlyWifiTetheringIsAHotspot() {

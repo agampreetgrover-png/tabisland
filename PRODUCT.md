@@ -22,8 +22,10 @@ An accessibility overlay measured from the phone's real camera cutout, with spri
 
 ## Capabilities and Constraints
 - Native Android Views written in code (no XML layouts, no Compose, no Material library), minSdk 31, targetSdk 36.
-- The island's priority order: ringing call > message > call in progress > timer > navigation/recording/flashlight > music > download or delivery > hotspot/mic/camera > idle. The next one waits in a second bubble.
-- 24 demo styles (Demo.groups) and 18 feature switches (Prefs.groups) share the island's state in `Island`.
+- The island's priority order: ringing call > message > one-time code > copy chip > call in progress > first timer > navigation > recording/flashlight/cab or train > other timers > music > download, delivery or cricket > hotspot/mic/camera > idle. The next one waits in a second bubble.
+- 31 demo styles (Demo.groups), 25 feature switches (Prefs.groups), a charge limit choice and a list of quiet apps share the island's state in `Island`.
+- One-time codes on Android 15+ need a second adb command (README); silent mode in the quick tools needs Do Not Disturb access.
+- Cricket and trip wording is parsed from assumed English formats, not yet checked against real notifications.
 - Never force-stop the app: that switches off its accessibility service.
 
 ## Brand Commitments

@@ -60,8 +60,12 @@ object Prefs {
             "nav" to "Navigation",
             "torch" to "Flashlight",
             "progress" to "Downloads and deliveries",
+            "cricket" to "Live cricket",
+            "transit" to "Cabs and trains",
             "record" to "Screen recording",
             "privacy" to "Hotspot, microphone and camera",
+            "otp" to "One-time codes, with a copy button",
+            "clip" to "Share or clear what you copy (Android 13+)",
         ),
         "System events" to listOf(
             "charge" to "Charging",
@@ -71,13 +75,20 @@ object Prefs {
         ),
         "Behaviour" to listOf(
             "idle" to "Show the pill when idle",
+            "tools" to "Quick tools: swipe down on the idle pill",
+            "recorder" to "Recorder button in the quick tools",
             "split" to "Second bubble for two things at once",
             "fullscreen" to "Hide in fullscreen apps",
+            "dnd" to "Respect Do Not Disturb",
             "haptics" to "Haptics",
         ),
     )
 
     class Slider(val key: String, val label: String, val min: Int, val max: Int)
+
+    private val off = setOf("clip", "recorder") // off until the user turns them on
+    /** Whether switch [key] is on. "limit" is a level, 0 for off. */
+    fun on(p: SharedPreferences, key: String) = if (key == "limit") p.getInt(key, 0) > 0 else p.getBoolean(key, key !in off)
 
     val sliders = listOf(
         Slider("x", "Left and right", -40, 40),
@@ -118,6 +129,8 @@ class MainActivity : Activity() {
     private lateinit var reset: View
     private lateinit var demoHint: TextView
     private lateinit var testAction: TextView
+    private lateinit var quietAction: TextView
+    private lateinit var silentRow: LinearLayout
     private val seekBars = HashMap<String, SeekBar>()
 
     // the stage: the real IslandView at 1:1 scale under the camera ring, dragged to fit
@@ -249,22 +262,36 @@ class MainActivity : Activity() {
         val switches = HashMap<String, View>()
         val test = actionRow("Test fullscreen hiding", "Try") { toggleFullscreen() }
         testAction = test.getChildAt(1) as TextView
+        val quiet = actionRow("Quiet apps", "Choose") { startActivity(Intent(this, QuietAppsActivity::class.java)) }
+        quietAction = quiet.getChildAt(1) as TextView
+        silentRow = actionRow("Silent in the quick tools (turns on Do Not Disturb too)", "Allow") { open(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS), Settings.ACTION_SOUND_SETTINGS) }
         // a child setting means nothing while its parent switch is off
         fun deps() {
             enable(switches.getValue("peek"), prefs.getBoolean("media", true))
             val hiding = prefs.getBoolean("fullscreen", true)
             enable(test, hiding)
+            enable(switches.getValue("tools"), prefs.getBoolean("idle", true)) // there is no idle pill to swipe
+            for (v in listOf(switches.getValue("recorder"), silentRow)) enable(v, prefs.getBoolean("idle", true) && prefs.getBoolean("tools", true))
             if (!hiding && fullscreen) toggleFullscreen() // its Stop row is disabled now, so stop here
         }
         for ((title, items) in Prefs.groups) {
             col.addView(heading(title))
             val rows = items.map { (key, label) ->
-                switchRow(label, prefs.getBoolean(key, true)) { prefs.edit().putBoolean(key, it).apply(); deps() }.also { switches[key] = it }
+                switchRow(label, Prefs.on(prefs, key)) { prefs.edit().putBoolean(key, it).apply(); deps() }.also { switches[key] = it }
             }
-            val extra = if (title == "Behaviour") listOf(test) else emptyList()
+            val extra = when (title) {
+                "Behaviour" -> listOf(silentRow, test, quiet)
+                "System events" -> listOf(choiceRow("Remind me to unplug", listOf(0 to "Off", 80 to "80%", 85 to "85%"), prefs.getInt("limit", 0)) {
+                    prefs.edit().putInt("limit", it).apply()
+                })
+                else -> emptyList()
+            }
             col.addView(group(*(rows + extra).toTypedArray()))
         }
         deps()
+
+        col.addView(heading("History"))
+        col.addView(group(actionRow("Recent activity", "Open") { startActivity(Intent(this, RecentActivity::class.java)) }))
 
         col.addView(heading("Fit to your camera"))
         col.addView(text("Exact values for the preview at the top. The island moves as you drag.", 13f, PUMICE).apply { setPadding(dp(16), 0, dp(16), dp(10)) })
@@ -318,6 +345,7 @@ class MainActivity : Activity() {
         super.onResume()
         Island.syncHeadsUp(this) // repairs a value left at 0 by a process killed without callbacks (force-stop)
         refreshStatus()
+        quietAction.text = when (val n = prefs.getStringSet(QUIET_APPS, null).orEmpty().size) { 0 -> "Choose"; 1 -> "1 app"; else -> "$n apps" }
         // the service owns onChange; the preview gets its own hook, coalesced to one render per frame like the service's
         Island.preview = { handler.removeCallbacks(renderLater); handler.post(renderLater) }
         layoutPreview()
@@ -331,6 +359,7 @@ class MainActivity : Activity() {
             ?.contains("$packageName/") == true
         val running = Island.onChange != null // enabled in settings isn't enough: the service can be bound but dead
         runningShown = running
+        (silentRow.getChildAt(1) as TextView).text = if (getSystemService(NotificationManager::class.java).isNotificationPolicyAccessGranted) "On" else "Allow"
         val notif = getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(ComponentName(this, MediaListener::class.java))
         val secure = checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
@@ -470,14 +499,16 @@ class MainActivity : Activity() {
         if (Island.held?.invoke() == true) return // top() would move the queue on under that finger; its release calls back
         val now = System.currentTimeMillis()
         if ((Island.onChange != null) != runningShown) refreshStatus() // the island started or stopped under this screen
-        val live = Island.top(now) { it == Island.demo || prefs.getBoolean(it, true) }
-        val second = Island.second // for the bubble, set by top()
+        val top = Island.top(now) { it == Island.demo || Prefs.on(prefs, it) }
+        val tools = Island.demo == "tools" && top !is Flash && !(top is Call && top.ringing)
+        val live = top.takeUnless { tools }
+        val second = Island.second.takeUnless { tools } // for the bubble, set by top()
         // with "Show the pill when idle" off the real island is empty at rest; the stage still shows where it would sit,
         // dimmed, so there is something to drag
-        val ghost = live == null && !prefs.getBoolean("idle", true) && !Island.calibrating
-        preview.show(live, live is Call && live.ringing, true, false, second)
+        val ghost = live == null && !tools && !prefs.getBoolean("idle", true) && !Island.calibrating
+        preview.show(live, tools || live is Call && live.ringing, true, false, second)
         preview.alpha = if (ghost) 0.4f else 1f
-        stageHint.animate().alpha(if (live == null && !Island.calibrating) 1f else 0f).setDuration(150).start()
+        stageHint.animate().alpha(if (live == null && !tools && !Island.calibrating) 1f else 0f).setDuration(150).start()
         if (Island.demo == null) { playing?.isSelected = false; playing = null; playingStyle = null } // the demo ended: no chip is playing
         listOf(live, second).forEach { l -> expiry(l)?.let { handler.postDelayed(renderLater, it - now + 16) } }
     }
@@ -619,6 +650,20 @@ class MainActivity : Activity() {
     private fun actionRow(title: String, action: String, onClick: () -> Unit) = row(onClick).apply {
         addView(text(title, 16f, BONE), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         addView(text(action, 15f, BONE, 600))
+    }
+
+    /** A setting with a few values: its label and a chip for each, the chosen one filled and outlined. */
+    private fun choiceRow(label: String, options: List<Pair<Int, String>>, value: Int, onChange: (Int) -> Unit) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(16), dp(8), dp(12), dp(8))
+        addView(text(label, 16f, BONE), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val chips = ArrayList<View>()
+        for ((v, name) in options) chips += pillButton(name) { chip -> chips.forEach { it.isSelected = it === chip }; onChange(v) }.apply {
+            contentDescription = "$label: $name"
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            isSelected = v == value
+        }
+        chips.forEach { addView(it) }
     }
 
     /** Monochrome switch: a white track when on, a grey one when off, black thumb either way, like the island over a bright screen. */

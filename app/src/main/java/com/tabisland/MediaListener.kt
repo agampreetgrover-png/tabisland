@@ -1,5 +1,6 @@
 package com.tabisland
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -31,6 +32,8 @@ class MediaListener : NotificationListenerService() {
     private val recordedSince = HashMap<String, Long>() // key -> elapsedRealtime a recorder without a chronometer was first seen
     private val me by lazy { ComponentName(this, MediaListener::class.java) }
 
+    private val journal by lazy { Journal(this, ::appLabel) }
+
     private val callback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) { meta = metadata; safe { publish() } }
         override fun onPlaybackStateChanged(state: PlaybackState?) { safe { publish() } }
@@ -45,6 +48,7 @@ class MediaListener : NotificationListenerService() {
     override fun onListenerConnected() {
         Island.listening = true; Island.syncHeadsUp(this) // the island shows notifications instead of the system banner
         Island.cancel = { safe { cancelNotification(it) } } // throws SecurityException once access is revoked
+        Island.askDnd = { on -> safe { requestInterruptionFilter(if (on) INTERRUPTION_FILTER_PRIORITY else INTERRUPTION_FILTER_ALL) } }
         val m = getSystemService(MediaSessionManager::class.java)
         msm = m
         m.addOnActiveSessionsChangedListener(sessions, me)
@@ -56,6 +60,7 @@ class MediaListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         Island.listening = false; Island.syncHeadsUp(this) // island no longer gets notifications, give the system banners back
         Island.cancel = null
+        Island.askDnd = null
         msm?.removeOnActiveSessionsChangedListener(sessions)
         attach(null)
         alerted.clear()
@@ -64,7 +69,8 @@ class MediaListener : NotificationListenerService() {
         art.clear()
         recordedSince.clear()
         Island.call = null
-        Island.timer = null
+        Island.clearTimers()
+        journal.stop()
         Island.clearOngoing("torch", PRIVACY) // no removal callbacks will arrive for the rest; these two aren't ours
     }
 
@@ -88,15 +94,17 @@ class MediaListener : NotificationListenerService() {
         popped.remove(sbn.key)
         notes.remove(sbn.key)
         recordedSince.remove(sbn.key)
-        val hadSlot = Island.call?.key == sbn.key || Island.timer?.key == sbn.key
-        if (Island.call?.key == sbn.key) Island.call = null
-        if (Island.timer?.key == sbn.key) Island.timer = null
+        if (Island.otp?.note == sbn.key) Island.otp = null
+        val hadSlot = Island.call?.key == sbn.key
+        if (hadSlot) Island.call = null
+        Island.setTimers(sbn.key, emptyList())
+        journal.timers(sbn.key, emptyList()); journal.gone(sbn.key)
         Island.removeFlash(sbn.key)
         Island.removeOngoing(sbn.key)
         if (hadSlot) rescan(sbn.key)
     }
 
-    // one call/timer slot: another running call or stopwatch may have been hidden behind the one that ended
+    // one call slot: another call may have been hidden behind the one that ended
     private fun rescan(gone: String) { safe { activeNotifications }?.forEach { if (it.key != gone && it.isOngoing) safe { classify(it, alert = false) } } }
 
     /** Another app's extras can hold a class we can't unparcel (BadParcelableException): skip it, never crash the listener. */
@@ -127,28 +135,39 @@ class MediaListener : NotificationListenerService() {
         }
         val title = x.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val text = (x.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: x.getCharSequence(Notification.EXTRA_TEXT))?.toString().orEmpty()
-        val chrono = if (sbn.isOngoing) chronometer(n) else null
+        val times = if (sbn.isOngoing) times(n) else emptyList()
+        val chrono = times.firstOrNull()?.takeIf { it.base != null }
         // a paused MetricStyle timer or stopwatch keeps only the frozen time: a still pill instead of a running one
-        val paused = if (sbn.isOngoing && chrono == null) metric(n)?.takeIf { it.containsKey("pausedDuration") }?.getLong("pausedDuration") else null
+        val paused = times.firstOrNull()?.left
         val nav = sbn.isOngoing && n.category == Notification.CATEGORY_NAVIGATION
         val progress = if (sbn.isOngoing) progressOf(n) else null // a finished, dismissible "100%" isn't live
         // a delivery or ride shows its minutes, not its bar's percent: Android 16's Live Update chip text, else the
         // time in its words ("Arriving in 12 mins"); a download has neither and keeps the percent
         val critical = if (sbn.isOngoing) x.getCharSequence("android.shortCriticalText")?.toString()?.takeIf { it.isNotBlank() } else null
         val delivery = pkg in DELIVERY_APPS // these may post no bar, or an endless one: the ETA alone makes the pill
-        val eta = critical?.let(::shortTime)
+        val eta = critical?.let { chipText(it, trip = pkg in TRANSIT_APPS, order = delivery) }
             ?: if (progress != null || delivery && sbn.isOngoing) eta(*words(x, title, text), delivery = delivery) else null
+        val isCall = n.category == Notification.CATEGORY_CALL && sbn.isOngoing
+        // before all else but a call: a score or trip has its own switch, off it shows nothing
+        val tracked = if (sbn.isOngoing && !isCall) tracked(sbn, x, title, text, critical, progress, chrono) else null
         val recording = sbn.isOngoing && isRecording(pkg, n.channelId, chrono != null, !n.actions.isNullOrEmpty())
         if (!recording) recordedSince.remove(sbn.key)
-        // an order that switches to a countdown stays an order: the one timer slot may be taken by a kitchen timer
-        val counting = !recording && chrono != null && sbn.isOngoing && n.category != Notification.CATEGORY_CALL &&
+        // an order that switches to a countdown stays an order, and doesn't line up with the kitchen timers
+        val counting = !recording && tracked == null && chrono != null && sbn.isOngoing && n.category != Notification.CATEGORY_CALL &&
             (delivery || Island.ongoing(sbn.key)?.pref == "progress")
-        if (!recording && !counting && ( // e.g. a finished download
+        if (!recording && !counting && tracked == null && ( // e.g. a finished download
             chrono != null || paused != null || !nav && progress == null && eta == null)) Island.removeOngoing(sbn.key)
         // an update that no longer qualifies (e.g. stopwatch paused, call ended, timer turned progress) must not leave the old one showing
-        val hadSlot = Island.call?.key == sbn.key || Island.timer?.key == sbn.key
-        if (Island.call?.key == sbn.key) Island.call = null
-        if (Island.timer?.key == sbn.key) Island.timer = null
+        val hadSlot = Island.call?.key == sbn.key
+        if (hadSlot) Island.call = null
+        val timers = if (isCall || recording || counting || tracked != null) emptyList() else timers(sbn, times, title.ifEmpty { text })
+        Island.setTimers(sbn.key, timers)
+        journal.timers(sbn.key, timers)
+        val order = if (tracked != null) tracked.pref == "transit" && Recent.on("transit") else isOrder(delivery, live = eta != null || progress != null,
+            said = (eta != null || progress != null) && eta(*words(x, title, text)) != null, counting = counting, was = journal.isOrder(sbn.key),
+            other = nav || recording || timers.isNotEmpty())
+        journal.gone(sbn.key, call = isCall, order = order)
+        if (order && !isCall) journal.order(sbn.key, pkg)
         // alarms, reminders and full-screen alerts get a 60 s card: they're usually ongoing, which the message path
         // skips, and an alarm app's non-ongoing one mustn't vanish after 6 s while it rings
         val alarm = n.category != Notification.CATEGORY_CALL && (n.fullScreenIntent != null ||
@@ -157,14 +176,17 @@ class MediaListener : NotificationListenerService() {
         // text still shows its app
         if (alert && alarm && (chrono == null && paused == null || n.fullScreenIntent != null) &&
             (title.isNotEmpty() || text.isNotEmpty() || n.fullScreenIntent != null) && alerted.add(sbn.key)) {
+            journal.alarm(pkg)
             pop(sbn, title.ifEmpty { if (text.isEmpty()) appLabel(pkg) else "" }, text, 60_000)
         }
         when {
-            n.category == Notification.CATEGORY_CALL && sbn.isOngoing -> {
-                val ringing = chrono == null && isRinging(x.getInt(Notification.EXTRA_CALL_TYPE), n.fullScreenIntent != null)
+            isCall -> {
+                @SuppressLint("InlinedApi") val type = x.getInt(Notification.EXTRA_CALL_TYPE) // only a name; Android 12 writes it too
+                val ringing = chrono == null && isRinging(type, n.fullScreenIntent != null)
                 val hangUp = callAction(x, Notification.EXTRA_HANG_UP_INTENT, "Hang up")
                 // a call being screened doesn't ring, but can be answered
                 val answer = callAction(x, Notification.EXTRA_ANSWER_INTENT, "Answer")
+                journal.call(sbn.key, title, pkg, waiting = ringing || chrono == null && answer != null)
                 val actions = if (!ringing) hangUp?.let { h -> // the dialer's own buttons (mute, speaker) stay; one hang up only
                     listOfNotNull(h, answer) + n.actions.orEmpty().filter { callRole(it.title?.toString().orEmpty(), it.semanticAction)?.first != CallRole.HANG_UP }
                 } else listOfNotNull(
@@ -172,25 +194,26 @@ class MediaListener : NotificationListenerService() {
                     answer).ifEmpty { null }
                 // a dialing or held call must not push an incoming one out of the slot; a demo's (no pkg) gives way to any real call
                 if (ringing || Island.call?.ringing != true || Island.call?.pkg == null) Island.call = Call(sbn.key, title, text,
-                    largeIcon(n) ?: appIcon(pkg), actions ?: n.actions?.toList().orEmpty(), chrono?.first,
+                    largeIcon(n) ?: appIcon(pkg), actions ?: n.actions?.toList().orEmpty(), chrono?.base,
                     pkg, n.contentIntent ?: n.fullScreenIntent, ringing, screening = !ringing && chrono == null && answer != null)
+            }
+            tracked != null -> {
+                Island.putOngoing(tracked)
+                // a score that changes with every ball isn't an alert each time, nor a trip's bar; "your ride is here" is
+                if (tracked.pref == "transit" && (progress == null && critical == null || isHere(title, text)))
+                    message(sbn, title, text, alert, high && !alarm)
             }
             // before the timer, whose slot its chronometer would otherwise take: with "record" off it shows nothing.
             // The system's own has no app to open on a long press
             recording -> Island.putOngoing(Ongoing(sbn.key, "record", "", "", tinted(R.drawable.ic_live_record, RED), RED, null, 2,
-                pkg.takeIf { it != SYSTEM_UI }, n.contentIntent, base = chrono?.first ?: recordedSince.getOrPut(sbn.key) {
+                pkg.takeIf { it != SYSTEM_UI }, n.contentIntent, base = chrono?.base ?: recordedSince.getOrPut(sbn.key) {
                     SystemClock.elapsedRealtime() + sbn.postTime - System.currentTimeMillis() }, pulse = true, label = "Screen recording"))
             counting -> {
                 Island.putOngoing(Ongoing(sbn.key, "progress", "", "", appIcon(pkg), BLUE, null, 1, pkg, n.contentIntent,
-                    base = chrono?.first, countDown = chrono?.second ?: false, label = appLabel(pkg)))
+                    base = chrono?.base, countDown = chrono?.countDown ?: false, label = appLabel(pkg)))
                 message(sbn, title, text, alert, high && !alarm)
             }
-            // first come keeps the slot (it was freed above if this is its own update), so a second running
-            // chronometer can't flip-flop with a Clock timer; a running one does take it from a paused one. The rescan
-            // shows the next once the shown one ends
-            sbn.isOngoing && (chrono != null || paused != null) -> if (Island.timer == null || chrono != null && Island.timer?.base == null)
-                Island.timer = Timer(sbn.key, paused?.let { "Paused " + DateUtils.formatElapsedTime(it / 1000) } ?: title.ifEmpty { text },
-                    appIcon(pkg), chrono?.first, chrono?.second ?: false, pkg, n.contentIntent)
+            timers.isNotEmpty() -> {} // set above
             // Google Maps: title is the distance to the next turn, large icon the turn arrow
             nav -> Island.putOngoing(Ongoing(sbn.key, "nav", title, "", largeIcon(n) ?: appIcon(pkg),
                 WHITE, null, 3, pkg, n.contentIntent))
@@ -202,7 +225,20 @@ class MediaListener : NotificationListenerService() {
             }
             else -> message(sbn, title, text, alert, high && !alarm)
         }
-        if (hadSlot && Island.call?.key != sbn.key && Island.timer?.key != sbn.key) rescan(sbn.key)
+        if (hadSlot && Island.call?.key != sbn.key) rescan(sbn.key)
+    }
+
+    /** A live score, or a ride or train on its way. Null for anything else these apps keep up, which goes the usual way. */
+    private fun tracked(sbn: StatusBarNotification, x: Bundle, title: String, text: String, chip: String?, progress: Int?, chrono: Time?): Ongoing? {
+        val pkg = sbn.packageName
+        val transit = pkg in TRANSIT_APPS
+        if (!transit && pkg !in CRICKET_APPS && pkg != GOOGLE) return null
+        val words = words(x, title, text).toList()
+        val r = (if (transit) transit(appLabel(pkg), chip, words, progress, chrono != null) else cricket(words + chip.orEmpty(), strict = pkg == GOOGLE)) ?: return null
+        val open = sbn.notification.contentIntent
+        val full = fullText(title, words)
+        return if (transit) r.ongoing(sbn.key, "transit", title, full, appIcon(pkg), BLUE, progress, 2, pkg, open, chrono?.base, chrono?.countDown == true)
+            else r.ongoing(sbn.key, "cricket", title, full, appIcon(pkg), WHITE, null, 1, pkg, open)
     }
 
     /** Pops [sbn] as a card if it is news. [urgent]: an ongoing one pops too. */
@@ -221,9 +257,27 @@ class MediaListener : NotificationListenerService() {
         if (alert && (!sbn.isOngoing || urgent) && !muted && (title.isNotEmpty() || text.isNotEmpty())) {
             val first = alerted.add(sbn.key)
             // an unchanged re-post (e.g. a read receipt or re-sort) isn't news; the same words sent again are
-            if (first || n.flags and Notification.FLAG_ONLY_ALERT_ONCE == 0 && popped[sbn.key] != signature(n, title, text))
-                pop(sbn, title, text, if (n.actions.isNullOrEmpty()) 4000 else 6000)
+            if (first || n.flags and Notification.FLAG_ONLY_ALERT_ONCE == 0 && popped[sbn.key] != signature(n, title, text)) {
+                if (n.category != Notification.CATEGORY_MISSED_CALL) journal.message(sbn.packageName) // the call itself is in the log
+                when {
+                    offerCode(sbn, title, text) -> popped[sbn.key] = signature(n, title, text) // the code's pill takes the card's place
+                    // the buttons lost their names with the text
+                    text == hiddenText -> pop(sbn, title, "Android hides this from Tab Island. Tap to open it.", 4000, buttons = false)
+                    else -> pop(sbn, title, text, if (n.actions.isNullOrEmpty()) 4000 else 6000)
+                }
+            }
         }
+    }
+
+    /** Offers the one-time code in [sbn], if it has one. Behind the keyguard it waits: the service shows it after the unlock. */
+    private fun offerCode(sbn: StatusBarNotification, title: String, text: String): Boolean {
+        if (Island.onChange == null || !Prefs.on(getSharedPreferences(Prefs.FILE, MODE_PRIVATE), "otp")) return false
+        // a ride's PIN is on its trip's card: a pill for it alone would hide the trip, and this alert
+        if (sbn.packageName in TRANSIT_APPS) return false
+        val code = findOtp(title, text) ?: return false
+        Island.otp = Otp(code, sbn.key, appLabel(sbn.packageName), appIcon(sbn.packageName), System.currentTimeMillis() + OTP_MS,
+            sbn.packageName, sbn.notification.contentIntent)
+        return true
     }
 
     /** Everything a notification says in text, the main lines first: where the ETA is differs from app to app. */
@@ -250,13 +304,13 @@ class MediaListener : NotificationListenerService() {
         try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString() }
         catch (e: PackageManager.NameNotFoundException) { "" }
 
-    private fun pop(sbn: StatusBarNotification, title: String, text: String, ms: Long) {
+    private fun pop(sbn: StatusBarNotification, title: String, text: String, ms: Long, buttons: Boolean = true) {
         val n = sbn.notification
         popped[sbn.key] = signature(n, title, text)
         if (!Island.showing) return // the system banner shows it; posting would show it a second time later
         Island.post(Flash("notif", title, text, largeIcon(n) ?: appIcon(sbn.packageName),
             accent = n.color, pkg = sbn.packageName, open = n.contentIntent ?: n.fullScreenIntent, id = sbn.key,
-            until = System.currentTimeMillis() + ms, actions = n.actions?.take(3).orEmpty(),
+            until = System.currentTimeMillis() + ms, actions = if (buttons) n.actions?.take(3).orEmpty() else emptyList(),
             autoCancel = n.flags and Notification.FLAG_AUTO_CANCEL != 0))
     }
 
@@ -265,25 +319,44 @@ class MediaListener : NotificationListenerService() {
     private fun callAction(x: Bundle, extra: String, title: String) =
         safe { x.getParcelable<Parcelable>(extra) as? PendingIntent }?.let { Notification.Action.Builder(null as Icon?, title, it).build() }
 
-    /** (elapsedRealtime base, countDown) from a chronometer notification or a running MetricStyle time. */
-    private fun chronometer(n: Notification): Pair<Long, Boolean>? {
-        val x = n.extras
-        // when = 0 (unset) would put the base 56 years back: a pill of huge hours
-        if (x.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER) && n.`when` > 0) {
-            return SystemClock.elapsedRealtime() + (n.`when` - System.currentTimeMillis()) to x.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN)
-        }
-        val v = metric(n) ?: return null
-        return if (v.containsKey("zeroElapsedRealtime")) v.getLong("zeroElapsedRealtime") to v.getBoolean("countDown") else null
-    }
+    /** One time a notification shows: running from or to [base] (elapsedRealtime), or frozen with [left] ms on it. */
+    private class Time(val base: Long?, val left: Long?, val countDown: Boolean, val label: String)
 
     /**
-     * The first metric's value of a MetricStyle notification (Google Clock's timers and stopwatch on Android 16+): no
-     * chronometer, no text, the time is in "android.metrics". Notification.Metric isn't in SDK 36, so read the bundle.
+     * The times in a chronometer or MetricStyle notification (Google Clock's timers and stopwatch on Android 16+: no
+     * chronometer, no text). Notification.Metric isn't in SDK 36, so this reads its bundles, as Android 17 writes them.
      */
     // the typed getParcelableArrayList is API 33: on Android 12 it's a NoSuchMethodError, which safe() doesn't catch
     @Suppress("DEPRECATION")
-    private fun metric(n: Notification): Bundle? =
-        safe { (n.extras.getParcelableArrayList<Parcelable>("android.metrics")?.firstOrNull() as? Bundle)?.getBundle("value") }
+    private fun times(n: Notification): List<Time> {
+        val x = n.extras
+        val now = SystemClock.elapsedRealtime()
+        // when = 0 (unset) would put the base 56 years back: a pill of huge hours
+        if (x.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER) && n.`when` > 0)
+            return listOf(Time(now + (n.`when` - System.currentTimeMillis()), null, x.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN), ""))
+        val all = safe { x.getParcelableArrayList<Parcelable>("android.metrics")?.map { m ->
+            val v = (m as? Bundle)?.getBundle("value") ?: return@map null
+            val down = v.getBoolean("countDown"); val label = m.getString("label").orEmpty()
+            when {
+                v.containsKey("zeroElapsedRealtime") -> Time(v.getLong("zeroElapsedRealtime"), null, down, label)
+                v.containsKey("zeroTime") -> Time(now + (v.getLong("zeroTime") - System.currentTimeMillis()), null, down, label) // wall clock
+                v.containsKey("pausedDuration") -> Time(null, v.getLong("pausedDuration"), down, label)
+                else -> null // a distance, a heart rate
+            }
+        } }.orEmpty()
+        // more countdowns are more timers; a second time counting up is the same stopwatch's lap
+        return all.firstOrNull()?.let { listOf(it) + all.drop(1).filterNotNull().filter { t -> t.countDown } }.orEmpty()
+    }
+
+    private fun timers(sbn: StatusBarNotification, times: List<Time>, title: String): List<Timer> {
+        val n = sbn.notification
+        // with several in one notification its button could be any one's
+        val toggle = times.singleOrNull()?.let { t -> n.actions?.firstOrNull { isTimerToggle(it.title?.toString().orEmpty(), t.base != null, t.countDown) &&
+            it.remoteInputs.isNullOrEmpty() && it.actionIntent?.isActivity == false && !it.isAuthenticationRequired } }?.actionIntent
+        return times.mapIndexed { i, t -> Timer(if (i == 0) sbn.key else "${sbn.key}#$i",
+            t.left?.let { "Paused " + DateUtils.formatElapsedTime(it / 1000) } ?: t.label.ifBlank { title },
+            appIcon(sbn.packageName), t.base, t.countDown, sbn.packageName, n.contentIntent, t.left, toggle) }
+    }
 
     /** The notification's own picture (contact photo, turn arrow); null when it can't be read or decodes to nothing. */
     private fun largeIcon(n: Notification): Drawable? =
@@ -380,7 +453,7 @@ private const val TIME = """(?:\d{1,2}:\d{2}(?: *(?:[ap]m\b|[ap]\.m\.))?|\d{1,2}
 private val CLOCK = rx("""(?<![\d:.,])$TIME(?: *(?:[-–]|to) *$TIME)?(?![\d:])""")
 // what the words before a time make of it, the nearest one deciding: "placed at 7:30, arriving by 8:05"
 private val COMING = rx("""\b(?:arriv(?:e|es|ing|al)|reach(?:es|ing)?|eta|expected|deliver(?:y|ing|s)?|be delivered|be there|away|on (?:the|its|his|her) way|pick-? ?up|drop-? ?off|meet)\b""")
-private val NOT_COMING = rx("""%|\b(?:placed|ordered|delivered|arrived|reached|picked|packed|prepared|accepted|confirmed|assigned|started|updated|since|delayed|offer|coupon|code|otp|discount|cashback|sale|deal|cancel\w*|refund\w*|pay(?:ment|ing)?|valid|expir\w*|wait\w*|tomorrow|yesterday)\b""")
+private val NOT_COMING = rx("""%|\b(?:placed|ordered|delivered|arrived|reached|picked|packed|prepared|accepted|confirmed|assigned|started|updated|since|delay(?:ed)?|late|offer|coupon|code|otp|discount|cashback|sale|deal|cancel\w*|refund\w*|pay(?:ment|ing)?|valid|expir\w*|wait\w*|tomorrow|yesterday)\b""")
 private val NOT_A_WAIT = rx("""(?:₹|#|\brs\.?|\binr|\b(?:for|last|past|every)(?: the)?(?: next)?) *$""") // "₹120 min order", "for 30 mins"
 private val GONE = rx("""^ *(?:ago|late|early|earlier|delay\w*|old|of|tomorrow|yesterday)\b""")
 // the rider's time to the restaurant isn't the order's: "will reach the restaurant in 5 mins", "5 mins away from the store"
@@ -466,7 +539,14 @@ internal fun callRole(title: String, semantic: Int): Pair<CallRole, Boolean>? = 
     else -> null
 }
 
+// shortcut: English titles, as HANG_UP. "Stop" pauses a stopwatch but ends a timer
+private val PAUSE = rx("""\bpause\b""")
+private val RESUME = rx("""\b(?:resume|continue)\b|^start$""")
+internal fun isTimerToggle(title: String, running: Boolean, countDown: Boolean) =
+    if (running) PAUSE.containsMatchIn(title) || !countDown && title.trim().equals("stop", ignoreCase = true) else RESUME.containsMatchIn(title.trim())
+
 /** Incoming and unanswered: CallStyle says so, or (no CallStyle) a full-screen intent, which is how calls ring; dialing has neither. */
+@SuppressLint("InlinedApi") // plain numbers
 internal fun isRinging(callType: Int, fullScreen: Boolean) =
     callType == Notification.CallStyle.CALL_TYPE_INCOMING || callType == Notification.CallStyle.CALL_TYPE_UNKNOWN && fullScreen
 

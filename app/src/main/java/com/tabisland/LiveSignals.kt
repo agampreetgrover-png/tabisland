@@ -1,5 +1,6 @@
 package com.tabisland
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -54,7 +55,8 @@ class LiveSignals(private val ctx: Context, private val handler: Handler, privat
         val audio = ctx.getSystemService(AudioManager::class.java)
         audio.registerAudioRecordingCallback(mic, handler)
         mic.onRecordingConfigChanged(audio.activeRecordingConfigurations)
-        ctx.registerReceiver(tether, IntentFilter(TETHER_STATE_CHANGED), Context.RECEIVER_EXPORTED)
+        @SuppressLint("InlinedApi") val exported = Context.RECEIVER_EXPORTED // a plain number, which Android 12 ignores
+        ctx.registerReceiver(tether, IntentFilter(TETHER_STATE_CHANGED), exported)
     }
 
     fun stop() {
@@ -81,7 +83,7 @@ class LiveSignals(private val ctx: Context, private val handler: Handler, privat
         val page = if (first == Signal.HOTSPOT) "android.settings.TETHER_SETTINGS" else Settings.ACTION_PRIVACY_SETTINGS
         val open = PendingIntent.getActivity(ctx, 0, Intent(page).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
         Island.putOngoing(Ongoing(PRIVACY, "privacy", "", words, ctx.tinted(first.icon, GREEN), GREEN, null, 0, null, open,
-            label = "In use: " + on.joinToString(", ") { it.spoken }), news)
+            label = "In use: " + on.joinToString(", ") { it.spoken }, still = on == listOf(Signal.HOTSPOT)), news)
     }
 }
 

@@ -38,48 +38,48 @@ class IslandTest {
         assertNull(dominant(IntArray(0))) // nothing to average: not black
     }
 
-    @Test fun callBeatsEverything() = assertSame(call, pick(call, flash(), timer, listOf(nav), media(true), now, all))
+    @Test fun callBeatsEverything() = assertSame(call, pick(call, flash(), listOf(timer), listOf(nav), media(true), now, all))
 
     @Test fun flashBeatsAnsweredCall() {
         val answered = Call("c", "Mom", "", null, emptyList(), 0L, "dialer", null)
         val f = flash()
-        assertSame(f, pick(answered, f, timer, emptyList(), null, now, all))
-        assertSame(answered, pick(answered, flash(until = now), timer, emptyList(), null, now, all))
+        assertSame(f, pick(answered, f, listOf(timer), emptyList(), null, now, all))
+        assertSame(answered, pick(answered, flash(until = now), listOf(timer), emptyList(), null, now, all))
     }
 
     @Test fun flashBeatsTimerUntilItExpires() {
         val f = flash()
-        assertSame(f, pick(null, f, timer, emptyList(), null, now, all))
-        assertSame(timer, pick(null, flash(until = now), timer, emptyList(), null, now, all))
+        assertSame(f, pick(null, f, listOf(timer), emptyList(), null, now, all))
+        assertSame(timer, pick(null, flash(until = now), listOf(timer), emptyList(), null, now, all))
     }
 
     @Test fun disabledFeatureFallsThrough() {
         val m = media(true)
-        assertSame(m, pick(call, flash(), null, listOf(nav), m, now) { it == "media" })
+        assertSame(m, pick(call, flash(), emptyList(), listOf(nav), m, now) { it == "media" })
     }
 
     @Test fun pausedMediaStaysForFiveMinutes() {
         val m = media(false, now - PAUSED_KEEP_MS + 1)
-        assertSame(m, pick(null, null, null, emptyList(), m, now, all))
+        assertSame(m, pick(null, null, emptyList(), emptyList(), m, now, all))
         assertEquals(now + 1, expiry(m))
-        assertNull(pick(null, null, null, emptyList(), media(false, now - PAUSED_KEEP_MS), now, all))
+        assertNull(pick(null, null, emptyList(), emptyList(), media(false, now - PAUSED_KEEP_MS), now, all))
     }
 
     @Test fun navigationShowsOverMusicButDownloadsDoNot() {
         val m = media(true)
-        assertSame(nav, pick(null, null, null, listOf(download, nav), m, now, all))
-        assertSame(m, pick(null, null, null, listOf(download), m, now, all))
-        assertSame(download, pick(null, null, null, listOf(download), null, now, all))
+        assertSame(nav, pick(null, null, emptyList(), listOf(download, nav), m, now, all))
+        assertSame(m, pick(null, null, emptyList(), listOf(download), m, now, all))
+        assertSame(download, pick(null, null, emptyList(), listOf(download), null, now, all))
     }
 
-    @Test fun idleWhenNothing() = assertNull(pick(null, null, null, emptyList(), null, now, all))
+    @Test fun idleWhenNothing() = assertNull(pick(null, null, emptyList(), emptyList(), null, now, all))
 
     @Test fun dialingCallIsOnlyAPill() {
         val dialing = Call("c", "Mom", "", null, emptyList(), null, "dialer", null, ringing = false)
         val f = flash()
-        assertSame(f, pick(dialing, f, timer, emptyList(), null, now, all))
-        assertSame(dialing, pick(dialing, flash(until = now), timer, emptyList(), null, now, all))
-        assertSame(call, pick(call, f, timer, emptyList(), null, now, all))
+        assertSame(f, pick(dialing, f, listOf(timer), emptyList(), null, now, all))
+        assertSame(dialing, pick(dialing, flash(until = now), listOf(timer), emptyList(), null, now, all))
+        assertSame(call, pick(call, f, listOf(timer), emptyList(), null, now, all))
     }
 
     private fun queued(id: String, until: Long = System.currentTimeMillis() + 60_000, text: String = "hi") =

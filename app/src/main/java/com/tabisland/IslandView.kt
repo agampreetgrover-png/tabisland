@@ -58,6 +58,9 @@ private const val MUTED = 0xB3FFFFFF.toInt()
 private const val TRACK = 0x33FFFFFF
 private const val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
 private const val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
+private const val DIM_AFTER = 12_000L
+/** Black over content that has been still for a while; [amount] 0..1. */
+internal fun dimColor(amount: Float) = Color.argb((amount.coerceIn(0f, 1f) * 115).toInt(), 0, 0, 0)
 private const val EDGE_ALPHA = 90 // of 255: the music hairline is a hint of the cover's colour, not a frame
 
 // Pixel's system face; Typeface.create falls back to Roboto where it doesn't exist.
@@ -89,6 +92,8 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         fun send(pi: PendingIntent?)
         /** A button on message card [f] was tapped. */
         fun action(f: Flash, a: Notification.Action)
+        /** The copy chip's buttons: share what was copied, or clear it. */
+        fun clip(share: Boolean) {}
         /** The finger lifted off the pill, after any tap/longPress/swipeUp it made: renders were held until now. */
         fun released()
         /**
@@ -98,7 +103,16 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         fun bubble(left: Int, size: Int, label: String?) {}
         /** A sideways swipe on the pill: show the next (1) or the previous (-1) activity in it. */
         fun cycle(step: Int) {}
+        /** A swipe down or a double tap on the idle pill. */
+        fun openTools() {}
+        /** A button of the idle strip was tapped. */
+        fun tool(t: Tool) {}
     }
+
+    /** The idle pill may be touched, to open the strip. Set before show(). */
+    var idleTouch = false
+    /** What the strip shows; it is open when show() gets nothing live and "expanded". */
+    var tools = ToolsState.DEMO
 
     var haptics = true
     /** No card is open: all there is to read is in the pill's own description. */
@@ -135,11 +149,14 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         override fun onDrawForeground(c: Canvas) {
             super.onDrawForeground(c)
             val a = edge.s.value.coerceIn(0f, 1f)
-            if (a == 0f) return
-            edgePaint.color = accent
-            edgePaint.alpha = (a * EDGE_ALPHA).toInt()
-            val i = edgePaint.strokeWidth / 2
-            c.drawRoundRect(i, i, width - i, height - i, bg.cornerRadius - i, bg.cornerRadius - i, edgePaint)
+            if (a > 0f) {
+                edgePaint.color = accent
+                edgePaint.alpha = (a * EDGE_ALPHA).toInt()
+                val i = edgePaint.strokeWidth / 2
+                c.drawRoundRect(i, i, width - i, height - i, bg.cornerRadius - i, bg.cornerRadius - i, edgePaint)
+            }
+            // over the content, not an alpha on the island: the pill stays as black as the camera in it
+            if (dim.s.value > 0f) c.drawColor(dimColor(dim.s.value))
         }
     }.apply { background = bg; clipToOutline = true }
 
@@ -151,6 +168,10 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
     private val wave = Waveform(ctx)
     private val chrono = Chronometer(ctx).apply { textSize = 14f; typeface = font(600); fontFeatureSettings = "tnum"; maxLines = 1 }
     private var chronoLen = 0
+    private val clipButtons = LinearLayout(ctx).apply {
+        addView(iconButton(R.drawable.ic_clip_share, "Share what you copied", 8) { host.clip(share = true) }, LinearLayout.LayoutParams(dp(40), MATCH))
+        addView(iconButton(R.drawable.ic_clip_clear, "Clear the clipboard", 8) { host.clip(share = false) }, LinearLayout.LayoutParams(dp(40), MATCH))
+    }
     private var last: (() -> Unit)? = null // the last show(), re-run when the chronometer outgrows its measured width
     private var quiet = false // that re-run: the pill grows by a digit, which is no event to buzz for
     private val gap = Space(ctx)
@@ -166,6 +187,7 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         addView(ring, lp(18, 18).apply { marginStart = dp(8) })
         addView(wave, lp(20, 14))
         addView(chrono)
+        addView(clipButtons, LinearLayout.LayoutParams(WRAP, MATCH))
     }
     private val compact = LinearLayout(ctx).apply {
         gravity = Gravity.CENTER_VERTICAL
@@ -320,9 +342,36 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         addView(notifActions, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
     }
 
+    // ---- live score or trip: all its notification says, [icon | title ··· app / text], then the facts read out of it ----
+    private val detailIcon = roundImage(dp(24))
+    private val detailApp = label(13f, 400).apply { setTextColor(MUTED); maxWidth = dp(120) }
+    private val detailTitle = label(17f, 600).apply { maxLines = 2 }
+    private val detailText = label(15f, 400).apply { maxLines = 6; setPadding(0, dp(2), 0, 0) }
+    private val detailFacts = label(15f, 600).apply { maxLines = 2; fontFeatureSettings = "tnum" }
+    private val detailCard = LinearLayout(ctx).apply {
+        orientation = LinearLayout.VERTICAL
+        if (Build.VERSION.SDK_INT >= 35) contentSensitivity = View.CONTENT_SENSITIVITY_SENSITIVE // a ride's plate and PIN
+        addView(LinearLayout(ctx).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(detailIcon, lp(48, 48))
+            addView(column(
+                LinearLayout(ctx).apply {
+                    addView(detailTitle, LinearLayout.LayoutParams(0, WRAP, 1f))
+                    addView(detailApp, LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) })
+                },
+                detailText,
+            ), LinearLayout.LayoutParams(0, WRAP, 1f))
+        })
+        addView(detailFacts, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
+    }
+
+    // ---- the idle island's strip: [flashlight ringer bluetooth dnd recorder] ----
+    private val toolsCard = ToolsCard(ctx) { t -> iconButton(R.drawable.ic_flashlight, "", 12) { host.tool(t) } }
+
     // ---- the second activity, in its own circle right of the pill ----
-    private val bubbleRing = Ring(ctx)
-    private val bubble = Bubble(ctx, bubbleRing) { durationScale }
+    private val bubbleRing = Ring(ctx, thin = true)
+    private val bubbleWords = Chronometer(ctx).apply { typeface = font(600); fontFeatureSettings = "tnum"; letterSpacing = -0.02f; maxLines = 1; includeFontPadding = false }
+    private val bubble = Bubble(ctx, bubbleRing, bubbleWords) { durationScale }
     private var second: Live? = null // the item waiting behind the pill's, bubble or not: there is something to swipe to
 
     // ---- motion state ----
@@ -342,6 +391,8 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
     private val lean: Mover = Mover(0f) { pose() } // pulled sideways, −1..1 of the give
     private val stretch: Mover = Mover(0f) { pose() } // pulled down or pushed up, −1..1 of Motion.STRETCH
     private val edge: Mover = Mover(0f) { pill.invalidate() } // the hairline in the cover's colour, music only
+    private val dim: Mover = Mover(0f) { pill.invalidate() }
+    private val bubbleDim: Mover = Mover(0f) { bubble.dim = it }
     private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(1).toFloat() }
     private var wasCard = false // the last render showed a card: opening and closing one have their own haptics
     private var ticked = false // the drag being released already ticked at the threshold
@@ -377,8 +428,9 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         override fun onDown(e: MotionEvent) = true
         override fun onSingleTapUp(e: MotionEvent): Boolean { host.tap(); return true }
         override fun onLongPress(e: MotionEvent) {
-            // a long press opens the item's app: no buzz for one with nothing to open (charging, battery, unlock)
-            if (haptics && shown?.pkg != null) pill.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            // a long press opens the item's app, or on the idle pill the log: no buzz for one with nothing to open
+            // (charging, battery, unlock)
+            if (haptics && (idle || shown?.pkg != null)) pill.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             host.longPress()
         }
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
@@ -387,12 +439,18 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         }
     }).apply { setOnDoubleTapListener(null) } // otherwise a quick second tap is eaten as a double tap
 
+    // only while the pill is idle, where a single tap does nothing: see the touch listener
+    private val doubleTap = object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDoubleTap(e: MotionEvent): Boolean { host.openTools(); return true }
+    }
+    private val idle get() = shown == null && idleTouch && content == null
+
     init {
         addView(pill, LayoutParams(0, 0, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         addView(bubble, LayoutParams(0, 0, Gravity.TOP or Gravity.LEFT))
         // it hangs on the pill's live right edge, so it follows every spring frame and drag
         pill.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> hangBubble() }
-        for (v in listOf(compact, mediaCard, callCard, inCallCard, notifCard)) {
+        for (v in listOf(compact, mediaCard, callCard, inCallCard, notifCard, detailCard, toolsCard)) {
             v.visibility = GONE
             pill.addView(v, LayoutParams(0, 0, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         }
@@ -402,7 +460,8 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
                 MotionEvent.ACTION_DOWN -> press.to(1f, Motion.PRESS)
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { press.to(0f, Motion.PRESS); releasePull() }
             }
-            if (e.actionMasked == MotionEvent.ACTION_DOWN) swiping = false
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) { swiping = false; gestures.setOnDoubleTapListener(if (idle) doubleTap else null) }
+            if (e.actionMasked == MotionEvent.ACTION_UP && idle && ry(e) - downY > max(dp(16), abs(rx(e) - downX).toInt())) host.openTools()
             if (drag == null && e.actionMasked == MotionEvent.ACTION_MOVE) {
                 if (!swiping && !beginDrag(e)) beginSwipe(e)
                 if (drag == null) pull(rx(e) - downX, if (swiping) 0f else ry(e) - downY)
@@ -441,7 +500,7 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
     // the screen going off or the window going away sends no UP/CANCEL: end the touch here, or renders stay held forever
     override fun onScreenStateChanged(state: Int) { super.onScreenStateChanged(state); if (state == SCREEN_STATE_OFF) letGo() }
     override fun onWindowVisibilityChanged(v: Int) { super.onWindowVisibilityChanged(v); if (v != VISIBLE) letGo() }
-    override fun onDetachedFromWindow() { letGo(); super.onDetachedFromWindow() }
+    override fun onDetachedFromWindow() { letGo(); removeCallbacks(doze); super.onDetachedFromWindow() }
 
     /** Cancels a touch still in progress through the normal path: drag snap-back, seek end, press release, released(). */
     private fun letGo() {
@@ -472,6 +531,8 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         val below = max(dp(20), pillH - dp(4))
         callRow.setPadding(dp(16), below, dp(16), dp(14))
         notifCard.setPadding(dp(16), below, dp(16), dp(18))
+        detailCard.setPadding(dp(16), below, dp(16), dp(18))
+        toolsCard.setPadding(dp(14), below + dp(4), dp(14), dp(14))
     }
 
     /** [second] is the item for the bubble: it shows only beside the compact pill, where there is room for it. */
@@ -479,6 +540,7 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         last = { show(live, expanded, idleOn, hidden, second) }
         if (hidden) {
             hideBubble(); bubble.gone(); this.second = null
+            rested = null; removeCallbacks(doze)
             // a drag cut short by hiding would otherwise make every later show() return early
             drag = null
             stopMotion()
@@ -517,19 +579,43 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
             bubble.split(true)
             host.bubble(tw / 2 + dp(BUBBLE_GAP), pillH, describeBubble(s))
         } else hideBubble()
-        pill.contentDescription = describe(live)
-        touch = live != null
+        rest(live.takeIf { v === compact }, s.takeIf { side != null }, v)
+        pill.contentDescription = if (live == null && idleTouch) "Tab Island" else describe(live)
+        touch = live != null || idleTouch
         retarget(tw, th, delayStart = fadingOut)
         // these stop re-drawing themselves while hidden; shown again, they need a first frame to start
         wave.invalidate(); cardWave.invalidate(); ripple.invalidate()
         if (v === mediaCard) { removeCallbacks(ticker); post(ticker) }
     }
 
+    // ---- left alone, what only sits there dims; a touch or any change brightens it at once ----
+
+    private var rested: List<Any?>? = null // what the island showed when the wait began
+    private var pillStill = false
+    private var bubbleStill = false
+    private val doze: Runnable = Runnable { if (held) wake() else { if (pillStill) dim.to(1f, Motion.DIM); if (bubbleStill) bubbleDim.to(1f, Motion.DIM) } }
+
+    private fun rest(main: Live?, side: Live?, content: View?) {
+        val now = listOf(content, main?.let(::idOf), still(main), side?.let(::idOf), still(side))
+        if (now == rested) return // most renders change nothing to see
+        rested = now
+        pillStill = still(main) != null; bubbleStill = still(side) != null
+        wake()
+    }
+
+    private fun wake() {
+        dim.set(0f); bubbleDim.set(0f)
+        removeCallbacks(doze)
+        if (pillStill || bubbleStill) postDelayed(doze, DIM_AFTER)
+    }
+
     private fun bind(l: Live?, expanded: Boolean, idleOn: Boolean): Triple<View?, Int, Int> = when {
+        l == null && expanded -> { toolsCard.bind(tools); Triple(toolsCard, min(maxW, toolsCard.naturalWidth()), fit(toolsCard, dp(ToolsCard.SIZE))) }
         l == null -> if (idleOn) Triple(null, idleW, pillH) else Triple(null, 0, 0)
         l is Media && expanded -> { bindMedia(l); Triple(mediaCard, maxW, fit(mediaBody, dp(148))) }
         l is Call && l.ringing && expanded -> { bindCall(l); Triple(callCard, maxW, fit(callRow, dp(52))) }
         l is Call && !l.ringing && expanded -> { bindInCall(l); Triple(inCallCard, maxW, fit(inCallCard, dp(48))) }
+        l is Ongoing && l.card != null && expanded -> { bindDetail(l, l.card); Triple(detailCard, maxW, fit(detailCard, dp(68))) }
         l is Flash && l.key == "notif" -> { bindNotif(l); Triple(notifCard, maxW, fit(notifCard, dp(68))) }
         else -> Triple(compact, gapW + 2 * bindCompact(l), pillH)
     }
@@ -564,6 +650,8 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
                     else -> tick(l.since, false, GREEN)
                 }
             }
+            is Otp -> { icon = l.icon; left = l.code; right = "Copy"; accent = BLUE }
+            is Clip -> { icon = clipIcon; left = "Copied" }
             is Flash -> { icon = l.icon; left = l.title; right = l.text; accent = l.accent; level = l.level }
             is Ongoing -> {
                 icon = l.icon; left = l.title; accent = l.accent; level = l.level
@@ -572,6 +660,9 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         }
         // the settings preview shows the same Flash: a drawable redraws, and buzzes, for only one view, so each gets its own
         if (icon is UnlockDrawable) { if (icon !== unlockSrc) { unlockSrc = icon; unlockOwn = UnlockDrawable(WHITE) }; icon = unlockOwn }
+        clipButtons.visibility = if (l is Clip) VISIBLE else GONE
+        // a code is hidden from screen sharing, as the cards are
+        if (Build.VERSION.SDK_INT >= 35) compact.contentSensitivity = if (l is Otp) View.CONTENT_SENSITIVITY_SENSITIVE else View.CONTENT_SENSITIVITY_AUTO
         val ringWasShown = ring.visibility == VISIBLE
         // the unlock padlock is the whole show, so it gets a bigger slot and a tick as it opens
         val iconSize = if (icon is UnlockDrawable) 28 else 22
@@ -582,6 +673,8 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         // the dark placeholder tile is for album art only; glyphs and app icons sit directly on the black
         (leftIcon.background as GradientDrawable).setColor(if (l is Media) 0xFF2C2C2E.toInt() else Color.TRANSPARENT)
         leftText.text = left
+        // a plate is known by its last digits: a pill narrowed by the bubble mustn't cut those
+        leftText.ellipsize = if (l is Ongoing && l.pref == "transit") TextUtils.TruncateAt.MIDDLE else TextUtils.TruncateAt.END
         leftText.visibility = if (left.isEmpty()) GONE else VISIBLE
         rightText.text = right
         rightText.setTextColor(accent)
@@ -591,6 +684,7 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         val lw = (if (icon != null) dp(iconSize + 8) else 0) + leftText.paint.measureText(left).toInt()
         val rw = when {
             wave.visibility == VISIBLE -> dp(20)
+            clipButtons.visibility == VISIBLE -> dp(80)
             chrono.visibility == VISIBLE -> { chronoLen = chrono.text.length; chrono.paint.measureText(chrono.text.toString()).toInt() + dp(4) }
             else -> rightText.paint.measureText(right).toInt() + (if (level != null) dp(26) else 0)
         }
@@ -757,6 +851,17 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         })
     }
 
+    private fun bindDetail(l: Ongoing, d: Detail) {
+        fun TextView.put(t: String) { text = t; visibility = if (t.isEmpty()) GONE else VISIBLE }
+        detailIcon.setImageDrawable(l.icon)
+        detailIcon.visibility = if (l.icon != null) VISIBLE else GONE
+        detailApp.put(l.pkg?.let { app(it).second }.orEmpty())
+        detailTitle.put(d.title)
+        detailText.put(d.text)
+        detailFacts.put(d.facts)
+        detailFacts.setTextColor(l.accent)
+    }
+
     private fun bindNotif(f: Flash) {
         notifIcon.setImageDrawable(f.icon)
         notifIcon.visibility = if (f.icon != null) VISIBLE else GONE
@@ -821,16 +926,19 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
     private fun bindBubble(l: Live) {
         val app = l.pkg?.let { app(it).first }
         val level = (l as? Ongoing)?.level
-        val accent = if (l is Ongoing) l.accent else WHITE
+        val accent = when (l) { is Ongoing -> l.accent; is Timer -> ORANGE; else -> WHITE }
         if (level != null) bubbleRing.set(level, accent, fromEmpty = bubbleRing.visibility != VISIBLE || !bubble.out)
         val icon = when (l) {
             is Media -> artTile // only for a new song's first moment: a drawn cover follows if it has none
             is Timer -> l.icon
             is Call -> l.icon
             is Ongoing -> l.icon
-            is Flash -> null // never in the bubble
+            is Flash, is Otp, is Clip -> null // never in the bubble
         }
-        bubble.show(idOf(l), (l as? Media)?.art, icon ?: app, accent, ring = level != null, photo = l is Media || l is Call)
+        bubble.show(idOf(l), (l as? Media)?.art, icon ?: app, accent, ring = level != null, photo = l is Media || l is Call,
+            // a recording keeps its red dot: that says more than how long
+            text = bubbleText(l), base = when (l) { is Timer -> l.base; is Ongoing -> l.base.takeIf { !l.pulse }; else -> null },
+            countDown = l is Timer && l.countDown || l is Ongoing && l.countDown)
     }
 
     /** Slides the bubble back into the pill, and stops it catching taps at once. */
@@ -845,16 +953,27 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         bubble.hang(pill.left + pill.translationX + pill.pivotX + (pill.width - pill.pivotX) * pill.scaleX, bg.cornerRadius)
 
     /** The service passes on presses: it catches the bubble's taps, this view only draws. */
-    fun pressBubble(down: Boolean) = bubble.press(down)
+    fun pressBubble(down: Boolean) { if (down) wake(); bubble.press(down) }
 
-    // the running time is the pill's: a timer in the bubble has only its name
+    /** The bubble's label with the time it shows right now, for when TalkBack asks. */
+    fun bubbleLabel(): String? {
+        val l = second ?: return null
+        val now = SystemClock.elapsedRealtime()
+        fun time(base: Long?, down: Boolean) = base?.let { clockText(if (down) it - now else now - it) }
+        val t = when (l) { is Timer -> time(l.base, l.countDown); is Ongoing -> time(l.base, l.countDown); is Call -> time(l.since, false); else -> null }
+        return listOfNotNull(describeBubble(l), t).joinToString(", ")
+    }
+
+    // without the running time, which the window's label can't follow: bubbleLabel() adds it
     private fun describeBubble(l: Live) = (if (l is Timer) l.label else describe(l)).orEmpty().ifBlank { if (l is Timer) "Timer" else "Live activity" }
 
     private fun describe(l: Live?): String? = when (l) {
         is Media -> "${l.title}, ${l.artist}"
         is Call -> "Call, ${l.name}"
         is Timer -> listOf(l.label, if (l.base != null) chrono.text.toString() else "").filter { it.isNotEmpty() }.joinToString(", ")
-        is Flash -> listOf(l.title, l.text).filter { it.isNotEmpty() }.joinToString(", ")
+        is Otp -> "Code from ${l.app}, ${spokenCode(l.code)}. Copy"
+        is Clip -> "Copied. Share or clear it"
+        is Flash -> l.label.ifEmpty { listOf(l.title, l.text).filter { it.isNotEmpty() }.joinToString(", ") }
         is Ongoing -> l.label.ifEmpty { listOf(l.title, l.text).filter { it.isNotEmpty() }.joinToString(", ") }
         null -> null
     }
@@ -1031,6 +1150,7 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         }
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             held = true
+            wake()
             pointer = e.getPointerId(0)
             downX = e.rawX; downY = e.rawY
             downEvent?.recycle()
@@ -1049,7 +1169,7 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
      * replay its down to the gesture detector, which never saw it, so the fling that follows reaches swipeUp().
      */
     private fun stealFlick(e: MotionEvent): Boolean {
-        if (content !== notifCard && content !== callCard && content !== inCallCard) return false
+        if (content !== notifCard && content !== callCard && content !== inCallCard && content !== toolsCard && shown !is Clip) return false
         val dy = ry(e) - downY
         // twice the slop: a thumb rolling off Answer/Reply keeps its tap, and the move below clears even the detector's
         // widened slop for ambiguous gestures
@@ -1271,7 +1391,7 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
         for (m in active) m.finish()
         active.clear()
         for (l in layers.values) l.hide()
-        press.set(0f); lean.set(0f); stretch.set(0f); edge.set(0f)
+        press.set(0f); lean.set(0f); stretch.set(0f); edge.set(0f); dim.set(0f); bubbleDim.set(0f)
         wasCard = false; ticked = false
     }
 
@@ -1300,6 +1420,7 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
 
     // ---- helpers ----
 
+    private val clipIcon by lazy { context.tinted(R.drawable.ic_clip_copy, WHITE) }
     private var artIcon: BitmapDrawable? = null
     private var artFor: Bitmap? = null // the cover [accent] is for, or is being worked out for
     private var accent = WHITE
@@ -1365,11 +1486,6 @@ class IslandView(ctx: Context, private val host: Host) : FrameLayout(ctx) {
             try { pm.getApplicationInfo(pkg, 0).let { pm.getApplicationIcon(it) to pm.getApplicationLabel(it).toString() } }
             catch (e: Exception) { null to null }
         }
-    }
-
-    private fun clockText(ms: Long): String {
-        val s = max(ms, 0L) / 1000
-        return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
@@ -1464,7 +1580,7 @@ private class Ripple(ctx: Context) : View(ctx) {
 }
 
 /** Ring gauge: fills from empty when it first appears, then glides between levels (e.g. download progress). */
-private class Ring(ctx: Context) : View(ctx) {
+private class Ring(ctx: Context, private val thin: Boolean = false) : View(ctx) {
     private var level = -1
     private var color = GREEN
     private var shown = 0f
@@ -1491,7 +1607,7 @@ private class Ring(ctx: Context) : View(ctx) {
 
     override fun onDraw(c: Canvas) {
         val s = min(width, height).toFloat()
-        val stroke = s * 0.16f
+        val stroke = if (thin) 2f * resources.displayMetrics.density else s * 0.16f
         paint.strokeWidth = stroke
         val ox = (width - s) / 2
         val oy = (height - s) / 2

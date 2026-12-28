@@ -12,13 +12,20 @@ It is measured from the phone's real camera cutout and moves with spring physics
 
 ## Features
 
-- **Two at once:** a second activity waits in its own bubble beside the pill. Tap it to swap, or swipe the pill sideways to cycle.
+- **Two at once:** a second activity waits in its own bubble beside the pill. It shows the time left, minutes or progress. Tap it to swap, hold it to pause or resume music and timers or turn off the flashlight, or swipe the pill sideways to cycle.
 - **Calls:** incoming, outgoing and in-progress, with answer and decline buttons. A call in progress opens into a card with its timer and the mute, speaker and hang up buttons your dialer offers.
 - **Messages:** expand into a card with reply actions. New ones queue instead of replacing each other.
 - **Music:** from any player, with cover art, seeking, the player's like button and an audio output switcher.
-- **Live activity:** timers, navigation, screen recording, downloads, deliveries with their arrival time, and the flashlight.
+- **One-time codes:** a code in a notification becomes a pill with a one-tap Copy, gone after a minute. Never on the lock screen. Android 15 and newer need the extra step below.
+- **Copied text (off by default):** a brief chip to share or clear what you just copied (Android 13+).
+- **Cricket and trips:** a live score, or a cab or train with its minutes, number plate, platform and delay. Tap for the full details.
+- **Live activity:** timers (several at once, the soonest first), navigation, screen recording, downloads, deliveries with their arrival time, and the flashlight.
 - **In use:** hotspot, microphone and camera.
-- **System:** charging, low battery and ringer changes.
+- **Charging:** time to full, fast charging, and an optional reminder to unplug at 80% or 85%.
+- **Quick tools:** swipe down on the idle pill, or double-tap it, for flashlight, ring/vibrate/silent, Bluetooth settings and Do Not Disturb, plus an optional Recorder button.
+- **Recent activity:** the last 20 calls, timers, alarms, deliveries, copied codes and notifications, by name and time only. Open it from the settings or, with quick tools on, by holding the idle pill.
+- **Quiet when you want it:** hide the island in apps you choose, and let Do Not Disturb hold back charging, copied text, cricket and song pop-ups. Calls, alarms and timers still come through.
+- **System:** low battery and ringer changes.
 - A settings screen that previews every style on demand, turns each feature on or off, and lets you drag and pinch the island to fit your camera.
 
 ## Requirements
@@ -51,11 +58,20 @@ Open Tab Island and follow its three steps:
    adb shell settings put global heads_up_notifications_enabled 1
    ```
 
+Two more things are optional:
+
+- **One-time codes on Android 15 and newer:** Android hides notifications with codes in them from apps like this one. This lets Tab Island read every notification Android treats as sensitive, not only codes:
+  ```sh
+  adb shell cmd appops set com.tabisland RECEIVE_SENSITIVE_NOTIFICATIONS allow
+  ```
+  Then turn notification access off and on again. To undo it, use `default` instead of `allow`.
+- **Silent mode in the quick tools:** needs Do Not Disturb access. The settings screen has a row for it. Android turns Do Not Disturb on along with it, and off again when you leave silent. While Do Not Disturb is on for another reason, the button opens the sound settings instead.
+
 Don't force-stop the app. Android switches off its accessibility service when you do, and you'll have to turn on step 1 again.
 
 ## Privacy
 
-Tab Island reads your notifications so it can show them on the island. It has no internet permission, so nothing it reads leaves the phone.
+Tab Island reads your notifications so it can show them on the island. It has no internet permission, so nothing it reads leaves the phone. The recent activity list is kept in memory only, without message text or codes, and a restart clears it. The clipboard is read only when you tap Share.
 
 ## Project docs
 
